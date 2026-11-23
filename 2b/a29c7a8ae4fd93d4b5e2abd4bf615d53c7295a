@@ -1,0 +1,23 @@
+enclosure/enclosure.py
+  s_1347537c39e9cf::t_e32c37962b1d63 16-18,66-74,77-78,81-82,91,93-94,406,533-534,738
+  s_1347537c39e9cf::t_3c40cb5b65049f 162-166,168
+  s_1347537c39e9cf::t_3eed88e7dd5cf6 167,747
+README.md
+  s_1347537c39e9cf::t_1dc7c32a31ba69 40,82,102
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2ba29c7a8ae4fd93d4b5e2abd4bf615d53c7295a",
+  "prompts": {},
+  "sessions": {
+    "s_1347537c39e9cf": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a20866-18fd-7211-b17d-2b8ef2f49676",
+        "model": "deepseek-flash"
+      },
+      "human_author": "htynkn <htynkn@gmail.com>"
+    }
+  }
+}
