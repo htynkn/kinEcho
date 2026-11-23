@@ -1,0 +1,20 @@
+.github/workflows/enclosure.yml
+  s_1347537c39e9cf::t_a7a58c4f623579 1-40,42-60,62-112,114-126
+  s_1347537c39e9cf::t_ba35fc0494f0d1 41,61,113
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d7cbac2b640ad19950b2b2c79e4abb4b11915376",
+  "prompts": {},
+  "sessions": {
+    "s_1347537c39e9cf": {
+      "agent_id": {
+        "tool": "pi",
+        "id": "01a20866-18fd-7211-b17d-2b8ef2f49676",
+        "model": "deepseek-flash"
+      },
+      "human_author": "htynkn <htynkn@gmail.com>"
+    }
+  }
+}
