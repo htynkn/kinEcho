@@ -170,21 +170,25 @@ def translate(verts, dxyz):
 t0 = time.time()
 base = refine(load_stl(OUT / "Base_lowres.stl"))
 lid = refine(load_stl(OUT / "Lid_lowres.stl"))
+panel = refine(load_stl(OUT / "Panel_lowres.stl"))
 pcb = refine(load_pcb_stl()) + np.array([DX, DY, DZ])
-print(f"  细分后: base {len(base)} / lid {len(lid)} / pcb {len(pcb)} 三角形")
+print(f"  细分后: base {len(base)} / lid {len(lid)} / pcb {len(pcb)} / "
+      f"panel {len(panel)} 三角形")
 
 ORANGE = (0.96, 0.47, 0.16)
 BLUE = (0.24, 0.45, 0.72)
 GREEN = (0.15, 0.55, 0.30)
 YELLOW = (0.90, 0.75, 0.20)
 
-# 整体视野（装配体尺寸 105.9 × 45.2 × 42.9）
-CTR = (53.0, 22.6, 21.5)
-RAD = (60.0, 29.0, 26.0)
+# 整体视野（装配体尺寸 99.8 × 45.2 × 44.7，含面板凸边框）
+CTR = (49.9, 22.6, 22.4)
+RAD = (57.0, 29.0, 27.0)
 
-assembled = [(base, ORANGE), (pcb, GREEN), (lid, BLUE)]
+WHITE = (0.86, 0.90, 0.94)
+assembled = [(base, ORANGE), (pcb, GREEN), (lid, BLUE), (panel, WHITE)]
 exploded = [(base, ORANGE), (translate(pcb, (0, 0, 26)), GREEN),
-            (translate(lid, (0, 0, 52)), BLUE)]
+            (translate(lid, (0, 0, 52)), BLUE),
+            (translate(panel, (0, 0, 68)), WHITE)]
 
 fig = plt.figure(figsize=(15, 10), dpi=160, facecolor="white")
 views = [
@@ -220,13 +224,22 @@ fig.tight_layout()
 fig.savefig(RENDER / "base_bottom.png", facecolor="white")
 plt.close(fig)
 
-# 底面：出音栅（喇叭平躺在 -X 端，朝下出声）
+# 前脸：出音栅（喇叭在板下左前角，朝 -Y）+ 顶盖/面板开孔
 fig = plt.figure(figsize=(9, 5), dpi=160, facecolor="white")
 ax = fig.add_subplot(111, projection="3d")
-draw_view(ax, [(base, ORANGE)], -62, -150, T("底面：出音栅 / 脚垫槽 / 螺丝沉孔",
-                                            "Bottom: grille / feet / screws"), CTR, RAD)
+draw_view(ax, assembled, 6, -90, T("前脸：出音栅 / Type-C / 拨柄",
+                                   "Front: grille / USB-C / switch"), CTR, RAD)
 fig.tight_layout()
-fig.savefig(RENDER / "bottom_grille.png", facecolor="white")
+fig.savefig(RENDER / "front_grille.png", facecolor="white")
+plt.close(fig)
+
+# 面板：顶面开孔（键窗 / 双麦孔 / 两个导光孔）
+fig = plt.figure(figsize=(9, 4.5), dpi=160, facecolor="white")
+ax = fig.add_subplot(111, projection="3d")
+draw_view(ax, [(panel, WHITE)], 90, -90, T("亚克力面板（Panel.dxf）",
+                                          "Acrylic panel"), CTR, RAD)
+fig.tight_layout()
+fig.savefig(RENDER / "panel.png", facecolor="white")
 plt.close(fig)
 
 print(f"渲染完成 {time.time() - t0:.1f}s → {RENDER}")

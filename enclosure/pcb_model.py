@@ -76,6 +76,10 @@ EXPECT = {
     "sw1_lever_bbox": (37.490, 39.850, 3.810, 40.990, 44.850, 6.310),
     "led_bbox": (87.700, 19.120, 1.640, 92.900, 24.320, 2.840),
     "led_lens_top": 3.140,
+    # 充电指示灯 LED1（红色 1206，靠 USB-C 那一侧）。板上有两颗灯：
+    #   LED2 = SK6812RGBW（5.2×5.2，整机状态灯，顶面导光孔）
+    #   LED1 = LED1206-R-RD_RED（3.0×1.51×0.6，随 TP4054 充电亮）
+    "chgled_bbox": (9.836, 36.888, 1.587, 12.836, 38.398, 2.187),
     "mic_ports": [(93.34, 30.82), (92.96, 14.31)],
     "mic_top": 2.496,
     "module_bbox": (59.580, 0.400, 1.590, 77.580, 26.000, 3.790),
@@ -122,7 +126,8 @@ class PcbModel:
     switch: dict            # {body, lever, center_x}
     usb: dict               # {bbox, cavity}
     mics: list              # [ {bbox, port, top} ]
-    led: dict               # {bbox, center, lens_top}
+    led: dict               # {bbox, center, lens_top}  SK6812RGBW 状态灯
+    chgled: dict            # {bbox, center, top}       红色 1206 充电灯
     module: dict            # {bbox, antenna_y}
     connectors: list        # [bbox]  板下 2P 接线座
     parts: dict             # {name: bbox}
@@ -215,6 +220,10 @@ class PcbModel:
         if not _close(self.led["lens_top"], e["led_lens_top"], 0.05):
             bad.append(f"灯珠顶面 {self.led['lens_top']:.3f} ≠ {e['led_lens_top']}")
 
+        if not _bbox_close(self.chgled["bbox"], e["chgled_bbox"]):
+            bad.append(f"充电灯 {tuple(round(v, 2) for v in self.chgled['bbox'])} "
+                       f"≠ 期望 {e['chgled_bbox']}")
+
         if not _bbox_close(self.module["bbox"], e["module_bbox"]):
             bad.append(f"BK7258 模组 {tuple(round(v, 2) for v in self.module['bbox'])} "
                        f"≠ 期望 {e['module_bbox']}")
@@ -278,6 +287,7 @@ class PcbModel:
             "usb": self.usb,
             "mics": self.mics,
             "led": self.led,
+            "chgled": self.chgled,
             "module": self.module,
             "connectors": self.connectors,
             "below_board_min_z": round(self.below_board_min_z, 3),
@@ -469,6 +479,27 @@ def load(path: Path | None = None, verbose: bool = True) -> PcbModel:
         "lens_top": round(lens_top, 3),
     }
 
+    # ---- 8b. 充电指示 LED1：红色 1206（3.0 × 1.51 × 0.6，贴板顶面） ------
+    # 与 R1206 区别：LED 的 3D 模型是 3.0 × 1.51，电阻是 3.2 × 1.6，尺寸可区分；
+    # 再用 EXPECT 里的坐标卡一遍（同一颗板上还有一颗 3.2 × 1.7 的元件）。
+    chg_bb = None
+    for s in solids:
+        sx, sy, sz = _size(s)
+        bb = _bb(s)
+        if 2.9 < sx < 3.1 and 1.4 < sy < 1.6 and 0.5 < sz < 0.7 \
+                and _close(bb[2], board_bb[5], 0.02):
+            if chg_bb is not None:
+                raise RuntimeError("找到两颗疑似充电灯（3.0 × 1.51 × 0.6）")
+            chg_bb = bb
+    if chg_bb is None:
+        raise RuntimeError("找不到充电指示灯（3.0 × 1.51 × 0.6）")
+    chgled = {
+        "bbox": tuple(round(v, 3) for v in chg_bb),
+        "center": (round((chg_bb[0] + chg_bb[3]) / 2, 3),
+                   round((chg_bb[1] + chg_bb[4]) / 2, 3)),
+        "top": round(chg_bb[5], 3),
+    }
+
     # ---- 9. BK7258_L 模组 + 屏蔽罩范围（天线净空段） ---------------------
     mod_bb = None
     for s in solids:
@@ -523,10 +554,12 @@ def load(path: Path | None = None, verbose: bool = True) -> PcbModel:
         usb=usb,
         mics=mics,
         led=led,
+        chgled=chgled,
         module=module,
         connectors=conns,
         parts={"usb": usb["bbox"], "sw1_body": switch["body"],
                "sw1_lever": switch["lever"], "led": led["bbox"],
+               "chgled": chgled["bbox"],
                "module": module["bbox"]},
         tall_parts=tall,
         below_board=below,
