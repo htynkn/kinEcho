@@ -32,6 +32,7 @@ X 压在 100 以内（嘉立创 3D 打印免费打样限 ≤100×100×100），X
   + 4 个 Ø8 螺丝凸台（滚花螺母胶粘在顶盖立柱里，螺丝从底面进，
   **与 AgentDock 完全同一套**：Ø6 沉孔 → 45° 导向锥 → Ø3.8 过孔，
   因为板底离地 27.4，用 M2.5×35）+ 侧壁开口（USB-C / 拨柄 / 挂绳孔）
+* 复位按键 SW2 不需要外壳开孔（顶面离顶盖 10.3 mm，拆壳才能按）
 * **Lid**（顶盖）= 2.0 mm 顶板 + 一圈 **2.6 宽 × 1.8 高凸边框（亚克力窝，
   照 AgentDock）** + 3.0 mm 定位止口 + 4 根立柱（Ø6）+ 2 个 19×19 键窗
   （中间 0.81 窄条加厚成竖筋）+ 2 根 **麦克风导声管**（Ø4.4/Ø1.6）+
@@ -53,7 +54,7 @@ from pathlib import Path
 
 from build123d import (
     Align, Box, Circle, Cone, Cylinder, ExportDXF, Pos, Rectangle,
-    RectangleRounded, Rot, export_step, export_stl, extrude, import_step,
+    RectangleRounded, Rot, Unit, export_step, export_stl, extrude, import_step,
 )
 
 import pcb_model
@@ -176,8 +177,17 @@ CHG_EXIT_D = 2.8                           # 出光孔（面板上开 Ø3.0）
 # 麦克风导声管：顶出声 MEMS 麦，声孔在顶面（z=2.496），离顶盖底面 10.4。
 # 从顶盖下表面伸一根 Ø4.4/Ø1.6 的管子到声孔上方 0.5（中间夹泡棉环密封），
 # 这样麦只“听”顶盖上的 Ø1.6 小孔，不会收到腔体里的喇叭声。
+# 一个孔够不够（每颗麦单独一孔，这是 MEMS 的标准接法）：
+#   * 麦本身的声孔只有 Ø0.35（pcb_model 按顶面最小内圈量出来的），
+#     Ø1.6 内孔 = 21 倍面积，Ø1.8 面板孔 = 26 倍，瓶颈始终在麦自己身上；
+#   * 管子 Ø1.6×11.4 + 前端 1 mm³ 小腔的声学上限 f0 = 1/(2π√(M·C)) ≈ 21 kHz，
+#     在语音带（300–3400 Hz，齿音到 8 kHz）里完全透明，不会发闷；
+#     粘性边界层在 8 kHz 只有 0.8 µm（比半径小 1000 倍），损耗可忽略。
+# 想再保险可以改 Ø2.0 内孔 / Ø2.2 面板孔（面板孔到边还有 0.79），代价是开口大一点。
 MIC_TUBE_D, MIC_TUBE_BORE = 4.4, 1.6
 MIC_TUBE_GAP = 0.5            # 管子下端与麦顶面的间隙（夹泡棉）
+# 复位按键 SW2（板顶局部 36.45/30.10，5.1×5.1，顶面 z=3.2）**不开口**：
+# 顶面离顶盖下表面还有 10.3，要从外面按到必须拆壳（故意做成防误触）。
 
 # --- 顶盖定位止口 ---------------------------------------------------------
 LIP_T, LIP_H, LIP_GAP = 1.2, 3.0, 0.15
@@ -644,8 +654,13 @@ def build_panel(L: Layout):
 
 
 def export_panel_dxf(L: Layout, path: Path) -> None:
-    """导出面板 2D 轮廓 + 开孔，直插嘉立创面板下单（DXF，单位 mm）。"""
-    exp = ExportDXF()
+    """导出面板 2D 轮廓 + 开孔，直插嘉立创面板下单（DXF，1:1、单位 mm）。
+
+    显式建 `PANEL` 图层：ExportDXF 默认只把实体挂到图层名上，不往 LAYER 表里
+    注册，个别在线解析器（嘉立创上传预检）会因此报「图层不存在」。
+    """
+    exp = ExportDXF(unit=Unit.MM)
+    exp.add_layer("PANEL")
     exp.add_shape(list(panel_sketch(L).faces()), layer="PANEL")
     exp.write(str(path))
 
@@ -706,6 +721,7 @@ def main():
                                                tolerance=0.1, angular_tolerance=0.3)),
         ("Lid_lowres.stl", lambda: export_stl(lid, str(OUT / "Lid_lowres.stl"),
                                               tolerance=0.1, angular_tolerance=0.3)),
+        ("Panel.step", lambda: export_step(panel, str(OUT / "Panel.step"))),
         ("Panel.stl", lambda: export_stl(panel, str(OUT / "Panel.stl"),
                                          tolerance=0.05, angular_tolerance=0.2)),
         ("Panel_lowres.stl", lambda: export_stl(panel, str(OUT / "Panel_lowres.stl"),

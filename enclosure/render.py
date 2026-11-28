@@ -17,7 +17,7 @@ RENDER.mkdir(exist_ok=True)
 # PCB 局部 → 外壳坐标的平移量，直接从 pcb_report.json + 建模参数算
 import sys
 sys.path.insert(0, str(HERE))
-from enclosure import WALL, WALL_X, CLEAR, Z_PCB_BOT  # noqa: E402
+from enclosure import WALL, WALL_X, CLEAR, Z_PCB_BOT, Z_TOP  # noqa: E402
 
 _bb = json.loads((OUT / "pcb_report.json").read_text())["board"]["bbox"]
 DX = WALL_X + CLEAR - _bb[0]
@@ -232,6 +232,34 @@ draw_view(ax, assembled, 6, -90, T("前脸：出音栅 / Type-C / 拨柄",
 fig.tight_layout()
 fig.savefig(RENDER / "front_grille.png", facecolor="white")
 plt.close(fig)
+
+# 顶盖开口（俯视）：4 处开孔 —— 2 键窗 / 状态灯阶孔 / 充电灯孔 / 2 麦孔
+fig = plt.figure(figsize=(13, 6), dpi=170, facecolor="white")
+ax = fig.add_subplot(111, projection="3d")
+draw_view(ax, [(lid, BLUE)], 90, -90, T("顶盖俯视：键窗 / 状态灯 / 充电灯 / 双麦孔",
+                                       "Lid top: all openings"), CTR, RAD)
+fig.tight_layout()
+fig.savefig(RENDER / "lid_top.png", facecolor="white")
+plt.close(fig)
+
+# 状态灯 + 充电灯 + 麦孔：局部放大（2 倍）
+def zoom_view(parts, elev, azim, title, center, radius, path):
+    fig = plt.figure(figsize=(9, 6), dpi=170, facecolor="white")
+    ax = fig.add_subplot(111, projection="3d")
+    draw_view(ax, parts, elev, azim, title, center, radius)
+    fig.tight_layout()
+    fig.savefig(path, facecolor="white")
+    plt.close(fig)
+
+
+zoom_view([(lid, BLUE), (panel, WHITE)], 62, -50,
+          T("状态灯导光孔（Ø7→Ø5→Ø3.4 + 面板 Ø3.6）",
+            "Status LED light pipe"),
+          (92.7, 24.3, Z_TOP - 0.5), (11, 11, 9), RENDER / "led_port.png")
+zoom_view([(lid, BLUE), (panel, WHITE)], 62, 40,
+          T("充电灯导光孔（Ø4.2→Ø2.8 + 面板 Ø3.0）",
+            "Charge LED light pipe"),
+          (13.7, 39.0, Z_TOP - 0.5), (11, 11, 9), RENDER / "chg_port.png")
 
 # 面板：顶面开孔（键窗 / 双麦孔 / 两个导光孔）
 fig = plt.figure(figsize=(9, 4.5), dpi=160, facecolor="white")
