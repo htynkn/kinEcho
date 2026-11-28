@@ -198,7 +198,7 @@ views = [
 for i, (parts, elev, azim, title) in enumerate(views, 1):
     ax = fig.add_subplot(2, 3, i, projection="3d")
     draw_view(ax, parts, elev, azim, title, CTR, RAD)
-fig.suptitle(T("KinEcho 小伴声匣 — Base / PCB / Lid",
+fig.suptitle(T("KinEcho 小伴音盒 — Base / PCB / Lid",
                "KinEcho Enclosure - Base / PCB / Lid"), fontsize=16)
 fig.subplots_adjust(left=0.01, right=0.99, top=0.94, bottom=0.01,
                     wspace=0.0, hspace=0.05)

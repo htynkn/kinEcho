@@ -1,4 +1,4 @@
-# KinEcho 小伴声匣
+# KinEcho 小伴音盒
 
 基于 BK7258 的无屏便携亲子语音对讲盒。双机械大键（按住发、拍下听），双 PDM 数字麦 + I2S 功放清晰对讲，自建私有云守护隐私，钢壳 18650 锂离子电池供电。
 
@@ -93,7 +93,8 @@
 | `firmware/` | 设备端固件（基于博通 Armino AVDK SDK / FreeRTOS），含录音、上传、播放状态机 |
 | `hardware/` | 原理图与 PCB 设计（立创 EDA 工程文件、BOM、焊接注意事项） |
 | `enclosure/` | 3D 外壳模型（STEP / STL / 装配图，含挂绳孔、出音孔、麦克风密封结构） |
-| `server/` | 服务端代码（轻量云函数 / 家庭服务器：HTTP API + 对象存储 + H5 收听页面） |
+| `server/` | 服务端（FastAPI + SQLite：HTTP API、WAV 存储、手机 H5 收听/说话页面） |
+| `docs/` | 功能设计与设备/服务端协议（`docs/protocol.md`） |
 
 ## 硬件架构概览
 
