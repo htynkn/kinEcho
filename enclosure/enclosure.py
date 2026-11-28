@@ -4,27 +4,36 @@
 
     uv run enclosure.py        # 建模 + 导出 STEP/STL + 尺寸/干涉/公差自检
 
+外形 **106.0 × 45.2 × 42.9**（长条：2.35 : 1 : 0.95）。上一版是
+99.8 × 64.2 × 38.9，深度 64 里有一大半是前脸那条 17 mm 深的喇叭腔；
+这一版把喇叭挪到板下，Z 从 38.9 涨到 42.9，Y 从 64.2 收到 45.2。
+
 设计基准（全部来自 PCB 3D 模型的实测值，见 ``pcb_model.py``）：
 
 * 板框 **94.975 × 39.975 × 1.586**，四角 R2.987，4 × Ø2.7 安装孔
 * 2 个 MX 轴轴心 (24.765,16.891) / (44.577,16.891)，键体顶面 z=13.04
 * 拨动开关在 +Y 边、USB-C 在 -X 边、2 个顶出声 PDM 麦 + WS2812 在 +X 边
-* 板下 2 个 PH2.0 接线座（喇叭 / 电池）沉到板下 6.0
+* **板下插件（会占底部空间，所有板下特征都按 SOLDER_CLEAR=1.0 让开）**：
+  2 个 PH2.0 接线座沉到板下 6.0（X 19.9–25.9/Y 34.9–39.5 与
+  X 49.2–53.8/Y 0.05–6.05）；拨动开关本体 12.9×5.6 伸到板下 1.9；
+  2 个 MX 键体 14×15.6 伸到板下 1.3；USB-C 壳体脚/焊包在 -X 端
 
 两件式结构（无亚克力面板，纯打印）：
 
-* **Base**（底座）= 底板 + 四壁 + **前部喇叭独立腔**（C49247001 /
-  3020BOX-8Ω2W-2P1.25，本体 20×30×7.3，向前出声，前壁开竖栅）+
-  中间 **18650 电池仓**（PCB 下方，焊线固定）+ 4 个 Ø8
-  螺丝凸台 + 电池仓壁兼 PCB 支撑 + 侧壁开口（USB-C / 拨柄 / 挂绳孔）
-  螺丝孔从底面进入：Ø6.0 沉孔 → 45° 导向锥 → Ø3.8 过孔（**与 AgentDock
-  完全同一套处理**，只是底座高了 ~23 mm，所以螺丝从 M2.5×8 换成 M2.5×30）
+* **Base**（底座）= 底板 + 四壁 + **板下喇叭仓**（C49247001 /
+  3020BOX-8Ω2W-2P1.25，本体 20×30×7.3 **平躺**在 -X 端、Type-C 正下方，
+  正面朝下，底板开 4 条竖栅）+ **板下 18650 电池仓**（喇叭右侧，长轴沿 X，
+  焊线固定）+ 4 个 Ø8 螺丝凸台（焊花螺母在顶盖里，螺丝从底面进，
+  **与 AgentDock 完全同一套**：Ø6 沉孔 → 45° 导向锥 → Ø3.8 过孔，
+  因为板底离地 27.4，用 M2.5×30）+ 侧壁开口（USB-C / 拨柄 / 挂绳孔）+
+  4 个 Ø10 脚垫沉孔（**底面出音，必须贴 ≥3 mm 硅胶脚垫把机身抬起来**）
 * **Lid**（顶盖）= 2.0 mm 顶板 + 3.0 mm 定位止口 + 4 根立柱（Ø6，胶粘滚花
   螺母）+ 2 个 19×19 键窗（中间保留 0.81 mm 窄条并整体加厚成竖筋）+
   2 根 **麦克风导声管**（Ø4.4/Ø1.6，从顶盖下表面伸到麦的声孔上方）+
   阶梯导光孔
 
-打印方向：Base 底面贴床、Lid 顶面贴床，**两件都不需要支撑**。
+打印方向：Base 底面贴床、Lid 顶面贴床，**两件都不需要支撑**（出音栅是竖直
+通槽，桥接宽度只有 2.2）。
 """
 from __future__ import annotations
 
@@ -62,65 +71,68 @@ FLOOR = 1.6                   # 底板厚
 CLEAR = 1.0                   # 内腔与 PCB 板边的单边间隙（照 AgentDock 的
                               # 第二版结论：±1.0 的活动量 + 加大的沉孔才拧得上）
 
-# --- 前部喇叭腔 -----------------------------------------------------------
-# PCB 上只有喇叭接线座（板下 PH2.0 焊盘），喇叭本体要由外壳给位置。
-# 选定 **C49247001 = XHXDZ 3020BOX-8Ω2W-2P1.25**（腔体喇叭，托盘装），
-# 规格书（2025-06-18 版，Unit:mm ±0.3）实测外形：
-#   * 本体 20.0±0.2（宽）× 30.0±0.2（长，含出线凸台）× 7.3±0.2（厚，
-#     含正面 0.5 凸沿；纯本体 6.8）
+# --- 板下喇叭仓（喇叭平躺，朝底面出声）-----------------------------------
+# PCB 上只有喇叭接线座（板下 PH2.0），喇叭本体由外壳定位。
+# 选定 **C49247001 = XHXDZ 3020BOX-8Ω2W-2P1.25**（腔体喇叭，自带塑料后腔），
+# 规格书（2025-06-18 版，Unit:mm ±0.3）：
+#   * 本体 20.0±0.2 × 30.0±0.2 × 7.3±0.2（含正面 0.5 凸沿）
 #   * 8Ω ±20%，额定 2W / 最大 2.5W，Fo 1.5kHz ±20%，SPL 97±3dB @0.1W/0.1m
 #   * 出线 160±10 mm，端子 2P 1.25 间距
-# **向前（-Y）出声**，30 那条边沿 X、20 那条边沿 Z：
-#   * 顶面已经被 2 个 19×19 键窗 + 2 个麦孔 + 导光孔占满，塞不下大喇叭；
-#   * 喇叭放前面后离 2 个麦（+X 边）最远，不会啸叫；
-#   * 前面单独一段腔体把电池/主板隔开，也顺手做成加强隔板。
-# 喇叭变薄（12 → 7.3）后背面空腔从 4.0 涨到 8.7 mm，等于给这颗 2W 喇叭
-# 白送一段背腔，低频比原 40×20×12 方案更好；前腔深度 17 保持不变。
-SPK_CHAMBER = 17.0            # 前腔净深（前壁内表面 → 隔板前表面）
-DIVIDER_T = 2.0               # 喇叭腔与电池/主板腔之间的隔板厚
-# 腔体喇叭本体（宽 X × 高 Z × 厚 Y），取规格书上限值以便包络留有余量
-SPK_W, SPK_H, SPK_D = 30.0, 20.0, 7.3
-SPK_GAP = 0.4                 # 喇叭与侧向定位筋的单边间隙
-SPK_WALL = 2.4                # 喇叭定位筋厚
-SPK_SHELF_T = 2.0             # 喇叭托板厚
-SPK_GASKET = 1.0              # 喇叭正面与内壁之间 EVA 泡棉垫（装配时贴）
-SPK_Z = 9.5                   # 喇叭底面高度（外壳坐标）
-SPK_XC = 40.0                 # 喇叭中心 X（外壳坐标）：**故意偏左**。
-                              # BK7258_L 的天线净空段在模组 -Y 端（PCB 局部
-                              # X 59.6–77.6 → 外壳 62.2–80.2），天线正朝前辐射；
-                              # 喇叭磁钢放在 X 25–55，离开天线 7 mm 以上。
-GR_W, GR_PITCH = 2.6, 3.8     # 前壁出音栅：竖槽宽 / 节距
-GR_H = 16.5                   # 竖槽高（≤ 喇叭 20 高，上下各留 1.75 边框）
-GR_N = 8                      # 竖槽数（7 × 3.8 + 2.6 = 29.2，落在 30 mm 宽喇叭内）
+# 摆放：**20 沿 X、30 沿 Y、7.3 沿 Z**，正面朝下贴着底板出声。
+# 为什么平躺 + 为什么这个朝向：
+#   * 竖在前脸要 17 mm 深的前腔 → 整机 Y 从 45 涨到 64；平躺只吃板下 7.3；
+#   * 30 那条边不能沿 Y 放：-X 端两颗 Ø8 螺丝柱（中心 Y 5.6 / 39.6）把可用
+#     Y 卡在 9.6…35.6（26 < 30）；而且 -X 端还要给螺丝沉孔 Ø6 让位；
+#   * 板下净高 25.8（电池 Ø19 决定），喇叭只有 7.3，头顶离板底还有 17.5 ——
+#     USB-C 壳体脚、接线座焊包（最低到板下 6.0）一个都碰不到，见自检。
+# 注意：3020BOX 自带密封后腔，外壳这边**不需要**再围封闭背腔，喇叭背面
+# 留空即可；装配时喇叭背面垫一块 8 mm EVA（顶到板底）把它压在泡棉垫上。
+SPK_TX, SPK_TY, SPK_TZ = 20.0, 30.0, 7.3   # 本体 X / Y / Z 尺寸
+SPK_X0 = 11.2                 # 喇叭 -X 面（外壳坐标）：-X 螺丝沉孔 Ø6 的
+                              # 边缘在 X 8.41，再留 0.5 → 8.9 起定位筋
+                              # （2.0 厚）+ 0.3 间隙 → 11.2
+SPK_GAP = 0.3                 # 喇叭与定位筋的单边间隙
+CRADLE_T = 2.0                # 喇叭定位筋厚
+CRADLE_H = 9.4                # 定位筋高：喇叭 7.3 + 0.7 让位 + 1.4 挡边
+SPK_FOAM = 1.0                # 喇叭正面与底板之间 EVA 泡棉垫（压紧后约 0.7）
+SPK_Z0 = FLOOR + SPK_FOAM     # 喇叭正面（-Z 面）高度
+DIVIDER_T = 2.0               # 喇叭仓 ↔ 电池仓隔板厚（兼电池 -X 挡墙）
+DIVIDER_H = 14.0              # 隔板高：必须矮于键体的板下部分（26.09），
+                              # 且矮于焊包容忍线（25.49-1.0）
+# 底板出音栅：4 条沿 Y 的竖槽，全部落在喇叭正面的内开口（约 14×24）以内，
+# 这样槽口外侧仍是一圈完整平面，泡棉垫才能压住密封。
+GRL_N, GRL_W, GRL_PITCH, GRL_L = 4, 2.2, 3.6, 22.0
 
 # --- Z 向尺寸链 -----------------------------------------------------------
-# 底座要同时装下：18650（Ø18.4，带保护板/热缩后按 Ø19 算）+ PCB 板下焊脚。
-# 实测：键轴焊脚最低点 −1.914（板下），电池顶面必须让开 0.8 以上的锡包余量。
-Z_PCB_BOT = 23.4              # PCB 底面高度（= 凸台/电池仓壁/筋顶面）
+# 板下 25.8 = 电池 Ø19（+0.2 泡棉 → 顶面 20.8）+ 板下插件让位。
+# 板下最低的插件是 2 个 PH2.0 接线座（沉到板下 6.0 → 21.4），电池顶面
+# 20.8 与它还有 0.6 的余量（接线座在 Y 的两端，电池走中间，本来也不重叠）。
+Z_UNDER = 25.8                # 板下净高：底板顶面 → PCB 底面
+Z_PCB_BOT = FLOOR + Z_UNDER   # PCB 底面高度 = 27.40（凸台/仓壁/筋顶面）
 Z_KEYS_CLEAR = 0.46           # 键体顶面与顶盖底面的间隙（照 AgentDock）
-Z_LID_BOT = Z_PCB_BOT + 13.5  # 顶盖底面 = 底座壁顶 = 36.90
+Z_LID_BOT = Z_PCB_BOT + 13.5  # 顶盖底面 = 底座壁顶 = 40.90
 LID_T = 2.0                   # 顶板厚
-Z_TOP = Z_LID_BOT + LID_T     # 顶板上表面 = 38.90
+Z_TOP = Z_LID_BOT + LID_T     # 顶板上表面 = 42.90
 
-# --- 18650 电池仓（PCB 正下方，长轴沿 X）---------------------------------
-# 电池仓四周壁顶到 Z_PCB_BOT：既是仓壁又是 PCB 的中间支撑（4 个角凸台 +
-# 3 面仓壁 + 后仓壁 = PCB 一共 7 处承接，按键 45 g 压力下 PCB 不会下弯）。
+# --- 18650 电池仓（板下，喇叭右侧，长轴沿 X）-----------------------------
+# -X 侧是喇叭仓隔板（DIVIDER_H），+Y 侧壁顶到 Z_PCB_BOT 兼 PCB 中部支撑，
+# -Y 侧壁在键体下面只能做矮（BAY_LOW_H），X > 56.4 之后没有键体了再拉满。
 BATT_D = 19.0                 # 电池最大外径（Ø18.4 裸芯 + 热缩/保护板）
 BATT_L = 69.0                 # 电池最大长度（65 裸芯 + 保护板 + 焊线）
-BAY_Y0, BAY_Y1 = 10.8, 30.4   # 仓内 Y 范围（19.6 → 电池单边 0.3 余量）
-BAY_X0, BAY_X1 = 10.0, 81.5   # 仓内 X 范围（71.5 → 电池两端各 1.25 余量）
+BATT_PAD = 1.0                # 电池两端余量
 BAY_WALL = 2.0                # 仓壁厚
-BAY_LOW_H = 14.0              # 前侧仓壁（−Y 那面）高度：必须矮于键体的板下
-                              # 部分（-1.31 → 22.09），否则键体会压在仓壁上
+BAY_LOW_H = 14.0              # -Y 侧壁（矮）：必须矮于键体的板下部分
+BAY_TALL_FROM_X = 56.4        # 从这个 X 起 -Y 侧壁拉满到板底：2 号键体
+                              # （外壳 X 39.99–53.99）之外的干净段
 BATT_Z0 = 1.8                 # 电池最低点（底板 1.6 + 0.2 泡棉胶）
-BATT_WIRE_NOTCH_W, BATT_WIRE_NOTCH_H = 8.0, 6.0   # 仓壁顶部的走线缺口
 
 # --- 紧固系统：与 AgentDock 完全一致的做法 --------------------------------
 # M2.5 圆头螺丝从**底面**穿入：Ø6.0 沉孔（2.2 深）→ 45° 导向锥 → Ø3.8 过孔
 # → PCB Ø2.7 孔 → 顶盖立柱里胶粘的 Ø3.5 滚花螺母（通孔螺纹）。
 # 唯一变的是长度：AgentDock 的 PCB 只离地 5.0，用 M2.5×8；本机 PCB 底面在
 # 23.4（下面要放 18650），所以用 **M2.5×30**（尖端 z=32.2，螺母腔顶 32.99）。
-SCREW_LEN = 30                # M2.5 × 30 圆头（M2.5×25 够不到螺母）
+SCREW_LEN = 35                # M2.5 × 35 圆头：板底在 27.4，比上一版高 4 mm，
+                              # M2.5×30 的尖端到 32.2，够不到螺母底面 34.2
 SCREW_D = 2.5                 # 螺杆公称直径（只用于公差链自检）
 SCREW_PASS_D = 3.8            # 凸台过孔：给 PCB 孔位偏差留 ±0.65
 HEAD_D, HEAD_T = 6.0, 2.2     # 螺丝头沉孔（从底面进）
@@ -132,7 +144,7 @@ NUT_OD = 3.5                  # 滚花铜螺母外径（M2.5 × L4.0，通孔）
 NUT_D, NUT_L = NUT_OD + 0.3, 4.0   # 螺母孔 Ø3.8（0.15/边胶层）
 # 螺母孔深 7.8：螺母被推到腔底天花板，底面在柱脚上方 3.8，M2.5×30 的尖端
 # 从下往上穿过后啮合 3.2 mm，尖端离腔底还有 0.79。
-NUT_DEPTH = 7.8
+NUT_DEPTH = 9.0
 NUT_STEP_D, NUT_STEP_T = 4.4, 0.8  # 孔口引导台阶（柱脚处，兼储胶槽）
 
 # --- 顶盖开口 -------------------------------------------------------------
@@ -173,12 +185,14 @@ SW_SLOT_PAD = 0.5             # 两端各留 0.5
 SW_WIN_PAD_Z = 0.4            # 窗口高度方向余量
 
 # --- 其他细节 -------------------------------------------------------------
-PAD_D, PAD_T = 10.0, 0.4      # 底部防滑垫沉槽（Ø10 × 0.4，贴硅胶垫）
-                              # 只做 0.4（2 层）深：再深就是一整块 14 mm
-                              # 的悬空顶盖，打印会塌；0.4 的沉槽几乎看不出来
-PAD_POS = ((13.0, 8.0), (88.0, 8.0), (13.0, 50.0), (88.0, 50.0))  # 外壳坐标
+# 底面出音 → 必须把机身抬起来，否则放在桌面/床上等于把喇叭捂住。
+# 这 4 个沉孔是给 Ø10 硅胶脚垫定位用的，**厚度至少要 3 mm**。
+PAD_D, PAD_T = 10.0, 0.6      # Ø10 × 0.6 定位沉槽
+PAD_POS = ((20.0, 8.0), (86.0, 8.0), (20.0, 37.2), (86.0, 37.2))
+                              # 位置避开 4 个螺丝沉孔（Ø6 中心在 X 5.41 /
+                              # 94.41、Y 5.60 / 39.60，半径 3）和喇叭栅
 LANYARD_D = 5.0               # 挂绳孔（+X 侧壁，Ø5，四周全在实体壁里）
-LANYARD_Y, LANYARD_Z = 26.0, 31.0   # 外壳坐标
+LANYARD_Y, LANYARD_Z = 22.59, 33.0  # 外壳坐标（+X 端那 7 mm 尾巴就是它）
 
 # 板底焊点净空：底座上任何顶到 PCB 底面的特征（凸台/电池仓壁/连接筋），
 # 都要在 XY 上离「板底几何」≥ SOLDER_CLEAR（STEP 里只有 Ø0.6 金属脚，
@@ -200,17 +214,30 @@ class Layout:
         x0, y0, _, x1, y1, _ = self.m.board
         self.dx = WALL_X + CLEAR - x0          # PCB 局部 X → 外壳 X
         self.dz = Z_PCB_BOT                    # PCB 局部 Z → 外壳 Z
-        self.out_w = (x1 - x0) + 2 * (WALL_X + CLEAR)
-        # 前部喇叭腔 + 隔板 + PCB 腔 + 后壁
-        self.front_in = WALL                                  # 前壁内表面
-        self.div0 = self.front_in + SPK_CHAMBER                # 隔板前表面 = 18.60
-        self.div1 = self.div0 + DIVIDER_T                      # 隔板后表面 = 20.60
-        self.cav_y0 = self.div1                                # PCB 腔前边界
-        self.cav_y1 = self.cav_y0 + (y1 - y0) + 2 * CLEAR      # PCB 腔后边界
-        self.out_d = self.cav_y1 + WALL
-        self.dy = self.cav_y0 + CLEAR - y0     # PCB 局部 Y → 外壳 Y
-        self.div0_local = self.div0 - self.dy   # 隔板前表面（PCB 局部）
-        self.div1_local = self.div1 - self.dy   # 隔板后表面（PCB 局部）
+        self.dy = WALL + CLEAR - y0            # PCB 局部 Y → 外壳 Y
+        # 内腔就是一整块圆角矩形（没了前脸那条喇叭腔和隔板）
+        self.out_d = (y1 - y0) + 2 * (WALL + CLEAR)
+        self.cav_y0 = WALL
+        self.cav_y1 = self.out_d - WALL
+
+        # 喇叭：平躺在 -X 端板下，Y 居中
+        self.spk_x0 = SPK_X0
+        self.spk_x1 = SPK_X0 + SPK_TX
+        self.spk_yc = self.out_d / 2
+        self.spk_y0 = self.spk_yc - SPK_TY / 2
+        self.spk_y1 = self.spk_yc + SPK_TY / 2
+        self.spk_z0 = SPK_Z0
+        self.spk_z1 = SPK_Z0 + SPK_TZ
+
+        # X 向长度 = max(板框那一段, 喇叭 + 隔板 + 电池那一段)
+        self.bay_x0 = self.spk_x1 + SPK_GAP + DIVIDER_T
+        pcb_chain = (x1 - x0) + 2 * (WALL_X + CLEAR)
+        bay_chain = self.bay_x0 + BATT_L + 2 * BATT_PAD + WALL_X
+        self.out_w = max(pcb_chain, bay_chain)
+        self.bay_x1 = self.out_w - WALL_X
+        self.bay_y0 = self.spk_yc - (BATT_D + 0.6) / 2
+        self.bay_y1 = self.spk_yc + (BATT_D + 0.6) / 2
+
         self.cav_r = self.m.corner_radius + CLEAR
         self.out_r = self.cav_r + WALL
         self.z_pcb1 = self.dz + self.m.thickness
@@ -222,13 +249,12 @@ class Layout:
 
     @property
     def cav(self):
-        """PCB 腔（外壳坐标）。"""
-        return (WALL_X, self.div1, self.out_w - WALL_X, self.out_d - WALL)
+        """内腔（外壳坐标）——顶盖止口、底座挖空都按它走。"""
+        return (WALL_X, WALL, self.out_w - WALL_X, self.out_d - WALL)
 
     @property
     def cav_all(self):
-        """整个内腔（含前部喇叭腔，外壳坐标）——顶盖止口按它走。"""
-        return (WALL_X, WALL, self.out_w - WALL_X, self.out_d - WALL)
+        return self.cav
 
 
 # ===========================================================================
@@ -288,58 +314,84 @@ def sw_slot_x(L: "Layout") -> tuple[float, float]:
     return c_sw - half, c_sw + half
 
 
-def gusset_rects_local(L: "Layout"):
-    """每个螺丝凸台朝最近内腔壁和隔板/后壁各一条连接筋（PCB 局部坐标）。
+def gusset_rects(L: "Layout"):
+    """每个螺丝凸台朝最近的两面内腔壁各一条连接筋（**外壳坐标**）。
 
     凸台中心到内腔壁只有 4.0（= CLEAR 1.0 + 孔距板边 3.0），Ø8 凸台刚好与
     内腔壁相切。纯相切在布尔运算里会留零厚度接缝，所以**显式加一条 2.4 宽、
     伸进壁里 1.0 的连接筋**，既消掉相切、又给螺丝柱加侧向刚度。
     """
-    m = L.m
+    x_lo, x_hi = WALL_X - 1.0, L.out_w - WALL_X + 1.0
+    y_lo, y_hi = WALL - 1.0, L.out_d - WALL + 1.0
     out = []
-    for hx, hy, _ in m.mount_holes:
-        # X 方向：朝更近的端壁
+    for hx, hy, _ in L.m.mount_holes:
+        x, y = L.XY(hx, hy)
         if hx < 47.5:
-            out.append((f"筋@{hx:.0f},{hy:.0f}→-X壁",
-                        hx - POST_D / 2 - 1.0, hy - GUSSET_W / 2, hx, hy + GUSSET_W / 2))
+            out.append((f"筋@{x:.0f},{y:.0f}→-X壁",
+                        x_lo, y - GUSSET_W / 2, x, y + GUSSET_W / 2))
         else:
-            out.append((f"筋@{hx:.0f},{hy:.0f}→+X壁",
-                        hx, hy - GUSSET_W / 2, hx + POST_D / 2 + 1.0, hy + GUSSET_W / 2))
-        # Y 方向：前排朝隔板，后排朝 +Y 壁
+            out.append((f"筋@{x:.0f},{y:.0f}→+X壁",
+                        x, y - GUSSET_W / 2, x_hi, y + GUSSET_W / 2))
         if hy < 20.0:
-            out.append((f"筋@{hx:.0f},{hy:.0f}→隔板",
-                        hx - GUSSET_W / 2, L.div0_local + 0.5,
-                        hx + GUSSET_W / 2, hy))
+            out.append((f"筋@{x:.0f},{y:.0f}→-Y壁",
+                        x - GUSSET_W / 2, y_lo, x + GUSSET_W / 2, y))
         else:
-            out.append((f"筋@{hx:.0f},{hy:.0f}→+Y壁",
-                        hx - GUSSET_W / 2, hy, hx + GUSSET_W / 2,
-                        hy + POST_D / 2 + 1.0))
+            out.append((f"筋@{x:.0f},{y:.0f}→+Y壁",
+                        x - GUSSET_W / 2, y, x + GUSSET_W / 2, y_hi))
     return out
 
 
-def bay_wall_rects_local(L: "Layout"):
-    """电池仓三面「高壁」（顶到 PCB 底面）的矩形（PCB 局部坐标）。"""
+def inner_walls(L: "Layout"):
+    """底板上所有从内底长起来的内部墙：(名字, x0, y0, x1, y1, z_top)。
+
+    **外壳坐标**，build_base 与自检探针共用同一份数据，不会脱节。
+    每个 z_top 都已经按「板下插件让位」核过：
+
+    * 喇叭定位筋 / 隔板（14.0）都矮于键体板下部分（26.09）和 2 号键体
+      （外壳 X 39.99–53.99）；
+    * 电池仓 +Y 侧壁和 -Y 侧壁的靠后一段拉到 27.40，兼作 PCB 中部支撑，
+      这两段在 Y 上都不碰任何板下零件（接线座在 Y 37.55+/2.65–8.65）。
+    """
+    g, t = SPK_GAP, CRADLE_T
+    sx0, sx1 = L.spk_x0, L.spk_x1
+    sy0, sy1 = L.spk_y0, L.spk_y1
+    x0, x1, y0, y1 = L.bay_x0, L.bay_x1, L.bay_y0, L.bay_y1
+    low = FLOOR + CRADLE_H
+    div = FLOOR + DIVIDER_H
+    full = Z_PCB_BOT
     return [
-        ("电池仓左壁", BAY_X0 - BAY_WALL, BAY_Y0 - BAY_WALL,
-         BAY_X0, BAY_Y1 + BAY_WALL),
-        ("电池仓右壁", BAY_X1, BAY_Y0 - BAY_WALL,
-         BAY_X1 + BAY_WALL, BAY_Y1 + BAY_WALL),
-        ("电池仓后壁", BAY_X0, BAY_Y1, BAY_X1, BAY_Y1 + BAY_WALL),
+        # 喇叭仓：-X / -Y / +Y 三面定位筋（+X 侧就是隔板）
+        ("喇叭筋-X", sx0 - g - t, sy0 - g - t, sx0 - g, sy1 + g + t, low),
+        ("喇叭筋-Y", sx0 - g - t, sy0 - g - t, sx1 + g + t, sy0 - g, low),
+        ("喇叭筋+Y", sx0 - g - t, sy1 + g, sx1 + g + t, sy1 + g + t, low),
+        # 喇叭 ↔ 电池隔板
+        ("喇叭电池隔板", sx1 + g, sy0 - g - t, sx1 + g + DIVIDER_T, sy1 + g + t, div),
+        # 电池仓 -Y 侧壁：键体下面只做矮，过了 2 号键体再拉满
+        ("电池仓-Y壁(矮)", x0, y0 - BAY_WALL, BAY_TALL_FROM_X, y0, low + 0.0),
+        ("电池仓-Y壁(高)", BAY_TALL_FROM_X, y0 - BAY_WALL, x1, y0, full),
+        # 电池仓 +Y 侧壁：整条拉满
+        ("电池仓+Y壁", x0, y1, x1, y1 + BAY_WALL, full),
     ]
 
 
 def support_probes_local(L: "Layout"):
-    """所有顶到 PCB 底面的底座特征，按 SOLDER_CLEAR 扩大后做成探针（局部坐标）。
+    """底座上所有伸进「板下插件区」的特征，按 SOLDER_CLEAR 扩大后的探针。
 
-    与 build_base 里加料同源（同一批参数），所以自检不会和实际几何脱节。
+    只取真正伸进 ``[below_board_min_z-0.5, 0]`` 这个窗口的部分：矮墙
+    （如喇叭筋 9.4、电池仓矮壁 14）离板底还有十几 mm，不算数。
     """
     m = L.m
-    z0 = m.below_board_min_z - 0.5
-    probes = [(f"螺丝凸台{i}", cyl(hx, hy, z0, 0.0, POST_D / 2 + SOLDER_CLEAR))
+    z0, z1 = m.below_board_min_z - 0.5, 0.0
+    probes = [(f"螺丝凸台{i}", cyl(hx, hy, z0, z1, POST_D / 2 + SOLDER_CLEAR))
               for i, (hx, hy, _) in enumerate(m.mount_holes, 1)]
-    for name, x0, y0, x1, y1 in bay_wall_rects_local(L) + gusset_rects_local(L):
+    src = [(n, x0, y0, x1, y1, zt) for n, x0, y0, x1, y1, zt in inner_walls(L)]
+    src += [(n, x0, y0, x1, y1, Z_PCB_BOT) for n, x0, y0, x1, y1 in gusset_rects(L)]
+    for name, x0, y0, x1, y1, ztop in src:
+        tz = min(ztop - L.dz, z1)
+        if tz <= z0:
+            continue                                    # 整个墙都在窗口以下
         probes.append((name, plate(x0 - SOLDER_CLEAR, y0 - SOLDER_CLEAR,
-                                   x1 + SOLDER_CLEAR, y1 + SOLDER_CLEAR, z0, 0.0)))
+                                   x1 + SOLDER_CLEAR, y1 + SOLDER_CLEAR, z0, tz)))
     return probes
 
 
@@ -350,21 +402,17 @@ def build_base(L: Layout):
     m = L.m
     cx0, cy0, cx1, cy1 = L.cav
 
-    # 4.1 外形 + 内腔（内腔 = 一整块圆角矩形，再把隔板加回去）
+    # 4.1 外形 + 内腔（一整块圆角矩形，没有隔板了）
     ax0, ay0, ax1, ay1 = L.cav_all
     base = plate(0, 0, L.out_w, L.out_d, 0, Z_LID_BOT, L.out_r)
     base -= plate(ax0, ay0, ax1, ay1, FLOOR, Z_LID_BOT + 1.0, L.cav_r)
-    # 隔板（喇叭腔 ↔ 电池/主板腔），顶面留 0.1 与顶盖脱开
-    base += plate(WALL_X - 0.5, L.div0, L.out_w - WALL_X + 0.5, L.div1,
-                  FLOOR, Z_LID_BOT - 0.1, r=0)
 
     # 4.2 四角螺丝凸台 + 连接筋
     for hx, hy, _ in m.mount_holes:
         x, y = L.XY(hx, hy)
         base += cyl(x, y, FLOOR, Z_PCB_BOT, POST_D / 2)
-    for name, x0g, y0g, x1g, y1g in gusset_rects_local(L):
-        base += plate(L.X(x0g), L.Y(y0g), L.X(x1g), L.Y(y1g),
-                      FLOOR, Z_PCB_BOT, r=0)
+    for name, x0g, y0g, x1g, y1g in gusset_rects(L):
+        base += plate(x0g, y0g, x1g, y1g, FLOOR, Z_PCB_BOT, r=0)
 
     # 4.2b 螺丝过孔 + 头部沉孔 + 导向锥（必须在加完筋之后切）
     for hx, hy, _ in m.mount_holes:
@@ -374,51 +422,24 @@ def build_base(L: Layout):
         base -= cone(x, y, HEAD_T, HEAD_T + HEAD_CONE_H,
                      HEAD_D / 2, SCREW_PASS_D / 2)
 
-    # 4.3 18650 电池仓（PCB 正下方）
-    base += plate(L.X(BAY_X0 - BAY_WALL), L.Y(BAY_Y0 - BAY_WALL),
-                  L.X(BAY_X0), L.Y(BAY_Y1 + BAY_WALL),
-                  FLOOR, Z_PCB_BOT, r=0)                       # 左端壁（高）
-    base += plate(L.X(BAY_X1), L.Y(BAY_Y0 - BAY_WALL),
-                  L.X(BAY_X1 + BAY_WALL), L.Y(BAY_Y1 + BAY_WALL),
-                  FLOOR, Z_PCB_BOT, r=0)                       # 右端壁（高）
-    base += plate(L.X(BAY_X0), L.Y(BAY_Y1),
-                  L.X(BAY_X1), L.Y(BAY_Y1 + BAY_WALL),
-                  FLOOR, Z_PCB_BOT, r=0)                       # 后壁（高）
-    base += plate(L.X(BAY_X0), L.Y(BAY_Y0 - BAY_WALL),
-                  L.X(BAY_X1), L.Y(BAY_Y0),
-                  FLOOR, FLOOR + BAY_LOW_H, r=0)               # 前壁（矮）
-    # 走线缺口：仓壁顶部，让电池/喇叭的线能进出（焊线固定，无弹簧仓）
-    base -= plate(L.X(BAY_X0 - BAY_WALL - 0.5), L.Y(16.0),
-                  L.X(BAY_X0 + 0.5), L.Y(16.0 + BATT_WIRE_NOTCH_W),
-                  Z_PCB_BOT - BATT_WIRE_NOTCH_H, Z_PCB_BOT + 0.5, r=0)
-    base -= plate(L.X(20.0), L.Y(BAY_Y1 - 0.5),
-                  L.X(20.0 + BATT_WIRE_NOTCH_W), L.Y(BAY_Y1 + BAY_WALL + 0.5),
-                  Z_PCB_BOT - BATT_WIRE_NOTCH_H, Z_PCB_BOT + 0.5, r=0)
-    # 喇叭线从隔板下方穿过（两个缺口：左侧走线 + 喇叭座正下方）
-    for nx0 in (1.5, 46.0):
-        base -= plate(nx0, L.div0 - 0.5, nx0 + 8.0, L.div1 + 0.5,
-                      FLOOR - 0.5, FLOOR + 5.5, r=0)
+    # 4.3 喇叭仓 + 电池仓的内部墙（数据与自检探针同源，见 inner_walls）
+    walls = inner_walls(L)
+    for name, x0, y0, x1, y1, ztop in walls:
+        base += plate(x0, y0, x1, y1, FLOOR, ztop, r=0)
 
-    # 4.4 前部喇叭腔：托板 + 两侧定位筋（顶部开口，喇叭从上往下放）
-    sx0 = SPK_XC - SPK_W / 2 - SPK_GAP - SPK_WALL
-    sx1 = SPK_XC + SPK_W / 2 + SPK_GAP + SPK_WALL
-    spk_x0 = SPK_XC - SPK_W / 2
-    # 托板拆成前后两条承托台（整块 30.8 × 17.7 的水平板在 FDM 上会大面积
-    # 塌陷；两条 2.6 / 5.4 深的台面跨距小，且喇叭底面本来只需要两端受力）
-    base += plate(sx0, WALL - 0.2, sx1, WALL + 2.4,
-                  SPK_Z - SPK_SHELF_T, SPK_Z, r=0)             # 前承托台
-    base += plate(sx0, L.div0 - 5.4, sx1, L.div0 + 0.5,
-                  SPK_Z - SPK_SHELF_T, SPK_Z, r=0)             # 后承托台
-    base += plate(sx0, WALL - 0.2, spk_x0, L.div0 + 0.5,
-                  SPK_Z - SPK_SHELF_T, SPK_Z + SPK_H + 1.5, r=0)   # 左筋
-    base += plate(spk_x0 + SPK_W + 2 * SPK_GAP, WALL - 0.2, sx1, L.div0 + 0.5,
-                  SPK_Z - SPK_SHELF_T, SPK_Z + SPK_H + 1.5, r=0)   # 右筋
-    # 前壁出音栅（竖槽，FDM 不需要支撑）
-    gr_xc = SPK_XC
-    for i in range(GR_N):
-        xc = gr_xc + (i - (GR_N - 1) / 2) * GR_PITCH
-        base -= slot_y(-0.5, WALL + 0.5, xc, SPK_Z + SPK_H / 2,
-                       GR_W, GR_H, r=1.0)
+    # 4.3b 走线：不另开缺口。板下所有内部墙最高 15.6（+Y 电池仓壁 27.4 那面
+    # 不需要跨线），喇叭/电池的线直接从仓壁上方翻过去接板下的 PH2.0 接线座：
+    #   * 喇叭线 → +Y 跨过喇叭筋（11.0）→ 喇叭接线座（X 22.3–28.3 / Y 37.6–42.2）
+    #   * 电池线 → -Y 跨过电池仓矮壁（15.6）→ 电池接线座（X 51.6–56.2 / Y 2.7–8.7）
+    # 这样仓壁保持完整（不切细缝），也不会有线被顶盖止口压住。
+
+    # 4.4 底板出音栅（4 条沿 Y 的竖槽）：全部落在喇叭正面内开口里，
+    # 槽口外侧保留一圈完整平面给 EVA 泡棉垫压紧密封。
+    for i in range(GRL_N):
+        xc = (L.spk_x0 + SPK_TX / 2) + (i - (GRL_N - 1) / 2) * GRL_PITCH
+        base -= plate(xc - GRL_W / 2, L.spk_yc - GRL_L / 2,
+                      xc + GRL_W / 2, L.spk_yc + GRL_L / 2,
+                      -0.5, FLOOR + 0.5, r=GRL_W / 2 - 0.2)
 
     # 4.5 侧壁开口
     # --- USB-C（-X 端壁）：以「插头空腔」定位；外侧小窗口 + 内侧让位台阶
@@ -447,7 +468,7 @@ def build_base(L: Layout):
                  align=(Align.CENTER, Align.CENTER, Align.MIN))
     base -= hole
 
-    # 4.6 底部防滑垫沉槽
+    # 4.6 脚垫定位沉槽（底面出音，靠这 4 个硅胶脚垫把机身抬起来）
     for px, py in PAD_POS:
         base -= cyl(px, py, -0.5, PAD_T, PAD_D / 2)
     return base
@@ -484,9 +505,7 @@ def build_lid(L: Layout):
         x, y = L.XY(hx, hy)
         lip -= cyl(x, y, Z_LID_BOT - LIP_H - 1.0, Z_LID_BOT + 1.0,
                    LID_POST_D / 2 + LIP_NOTCH)
-    # 隔板正好从内腔中间横穿：止口到这里要断开，否则会和底座隔板干涉
-    lip -= plate(0.0, L.div0 - 0.2, L.out_w, L.div1 + 0.2,
-                 Z_LID_BOT - LIP_H - 0.2, Z_LID_BOT + 0.1, r=0)
+    # 隔板已移到喇叭仓那侧（不高过 DIVIDER_H），止口不需要再断开
     lid += lip
 
     # 5.2 四根立柱 + 螺母盲孔（螺母从柱脚推入，顶到腔底天花板）
@@ -530,17 +549,18 @@ def build_lid(L: Layout):
 # 6. 装配体辅助（喇叭 / 电池包络，用于干涉与装配自检）
 # ===========================================================================
 def speaker_envelope(L: Layout):
-    """30 × 20 × 7.3 腔体喇叭（C49247001）的包络（外壳坐标，前面留 SPK_GASKET
-    泡棉）。"""
-    x0 = SPK_XC - SPK_W / 2
-    y0 = WALL + SPK_GASKET
-    return plate(x0, y0, x0 + SPK_W, y0 + SPK_D, SPK_Z, SPK_Z + SPK_H, r=0)
+    """20 × 30 × 7.3 腔体喇叭（C49247001）的包络（外壳坐标）。
+
+    平躺在 -X 端板下，正面（-Z）坐在 SPK_FOAM 厚的泡棉垫上朝底板出声。
+    """
+    return plate(L.spk_x0, L.spk_y0, L.spk_x1, L.spk_y1,
+                 L.spk_z0, L.spk_z1, r=0)
 
 
 def battery_envelope(L: Layout):
     """Ø19 × 69 的 18650 包络（含保护板/热缩），沿 X 横卧在电池仓里。"""
-    xc = L.X((BAY_X0 + BAY_X1) / 2)
-    yc = L.Y((BAY_Y0 + BAY_Y1) / 2)
+    xc = (L.bay_x0 + L.bay_x1) / 2
+    yc = (L.bay_y0 + L.bay_y1) / 2
     return (Pos(xc - BATT_L / 2, yc, BATT_Z0 + BATT_D / 2) * Rot(0, 90, 0)
             * Cylinder(BATT_D / 2, BATT_L,
                        align=(Align.CENTER, Align.CENTER, Align.MIN)))
@@ -735,26 +755,51 @@ def main():
           f"{Z_PCB_BOT + m.keys[0]['pin_below'] - bbb.max.Z:.2f} mm）", flush=True)
 
     # ---- 喇叭装配自检 ----------------------------------------------------
-    log("\n========== 腔体喇叭装配自检（C49247001 · 30×20×7.3）==========")
+    log("\n========== 腔体喇叭装配自检（C49247001 · 20×30×7.3 平躺朝下）==========")
     spk = speaker_envelope(L)
+    sb = spk.bounding_box()
     v_base = (spk & base).volume
     v_lid = (spk & lid).volume
-    # 喇叭正面对应的前壁：出音栅开口率
-    open_w = GR_N * GR_W
-    ratio = open_w * GR_H / (SPK_W * SPK_H)
+    # 出音栅开口率：按喇叭正面内开口（本体 30×20 各边再拓 3 mm 边框）算
+    inner = (SPK_TX - 6.0) * (SPK_TY - 6.0)
+    ratio = GRL_N * GRL_W * GRL_L / inner
     good = v_base < 0.01 and v_lid < 0.01 and ratio >= 0.45
     ok &= good
-    print(f"  {'✓' if good else '✗'} 喇叭包络 {SPK_W:.0f}×{SPK_H:.0f}×{SPK_D:.1f}"
-          f"  X {spk.bounding_box().min.X:.2f}…{spk.bounding_box().max.X:.2f}"
-          f"  Z {SPK_Z:.2f}…{SPK_Z + SPK_H:.2f}", flush=True)
+    print(f"  {'✓' if good else '✗'} 喇叭包络 {SPK_TX:.0f}×{SPK_TY:.0f}×{SPK_TZ:.1f}"
+          f"  X {sb.min.X:.2f}…{sb.max.X:.2f}  Y {sb.min.Y:.2f}…{sb.max.Y:.2f}"
+          f"  Z {sb.min.Z:.2f}…{sb.max.Z:.2f}", flush=True)
     print(f"     壳体余料 {v_base:.3f} mm³   顶盖余料 {v_lid:.3f} mm³   "
-          f"出音栅开口率 {ratio * 100:.0f}%（{GR_N} 槽 × {GR_W}×{GR_H}）", flush=True)
-    # 喇叭背面必须留泡棉/走线空间
-    gap_rear = L.div0 - (WALL + SPK_GASKET + SPK_D)
-    good = gap_rear >= 3.0
+          f"出音栅开口率 {ratio * 100:.0f}%（{GRL_N} 槽 × {GRL_W}×{GRL_L}）", flush=True)
+
+    # 喇叭包络 + SOLDER_CLEAR 不能再碰任何板下插件焊脚（用户要求：上下焊盘都要算）
+    spk_local = Pos(-L.dx, -L.dy, -L.dz) * plate(
+        L.spk_x0 - SOLDER_CLEAR, L.spk_y0 - SOLDER_CLEAR,
+        L.spk_x1 + SOLDER_CLEAR, L.spk_y1 + SOLDER_CLEAR,
+        L.spk_z0 - L.dz, 0.0, r=0)
+    v_pcb = 0.0
+    for bb, s in m.below_board:
+        inter = spk_local & s
+        if inter is not None:
+            v_pcb += sum(x.volume for x in inter.solids())
+    good = v_pcb < 0.01
     ok &= good
-    print(f"  {'✓' if good else '✗'} 喇叭背面 → 隔板  {gap_rear:5.2f} mm"
-          f"（贴 3 mm 泡棉压紧；要求 ≥ 3.0）", flush=True)
+    print(f"  {'✓' if good else '✗'} 喇叭上方（含 {SOLDER_CLEAR:.1f} 焊包余量）"
+          f"板下插件余料 {v_pcb:.3f} mm³；喇叭顶面到板底 "
+          f"{Z_PCB_BOT - sb.max.Z:.2f} mm", flush=True)
+
+    # 喇叭正面内开口必须完全包住出音栅（否则泡棉垫压不到完整平面）
+    gx0 = L.spk_x0 + SPK_TX / 2 - ((GRL_N - 1) / 2 * GRL_PITCH + GRL_W / 2)
+    gx1 = L.spk_x0 + SPK_TX / 2 + ((GRL_N - 1) / 2 * GRL_PITCH + GRL_W / 2)
+    rim_x = min(gx0 - L.spk_x0, L.spk_x1 - gx1)
+    rim_y = ((SPK_TY - GRL_L) / 2)
+    good = rim_x >= 2.0 and rim_y >= 2.0
+    ok &= good
+    print(f"  {'✓' if good else '✗'} 出音栅外沿到喇叭边：X {rim_x:.2f}  Y {rim_y:.2f}"
+          f" mm（泡棉垫可压宽度，要求 ≥ 2.0）", flush=True)
+
+    # 装配间隙：喇叭四周与定位筋、装配后上面还得压一块泡棉
+    print(f"     定位筋：单边间隙 {SPK_GAP:.2f} mm，筋高 {CRADLE_H:.1f}；"
+          f"背面到板底 {Z_PCB_BOT - sb.max.Z:.2f} mm 夹 8 mm EVA 压紧", flush=True)
 
     # ---- 顶盖开口 / 导声管自检 ------------------------------------------
     log("\n========== 顶盖开口 / 麦克风导声管自检 ==========")
@@ -849,9 +894,17 @@ def main():
     print(f"  {'✓' if good else '✗'} 挂绳孔 Ø{LANYARD_D:.0f} @(Y {LANYARD_Y:.1f},"
           f" Z {LANYARD_Z:.1f}) 余料 {v:.3f} mm³", flush=True)
     ax0, ax1 = m.module["antenna_y"]
-    print(f"     天线净空段（模组 Y {ax0:.2f}–{ax1:.2f}）以上无金属件：喇叭在"
-          f" X {spk.bounding_box().min.X:.1f}–{spk.bounding_box().max.X:.1f}，"
-          f"电池 Y {bbb.min.Y - L.dy:.1f}–{bbb.max.Y - L.dy:.1f}（局部）", flush=True)
+    ax0x, ax1x = m.module["bbox"][0], m.module["bbox"][3]
+    print(f"     天线净空段（模组局部 X {ax0x:.1f}–{ax1x:.1f}, Y {ax0:.1f}–{ax1:.1f}）"
+          f"投影下方不能有金属件：喇叭局部 X {L.spk_x0 - L.dx:.1f}–"
+          f"{L.spk_x1 - L.dx:.1f}，电池局部 Y {bbb.min.Y - L.dy:.1f}–"
+          f"{bbb.max.Y - L.dy:.1f}", flush=True)
+    ant = plate(L.X(ax0x), L.Y(ax0), L.X(ax1x), L.Y(ax1), 0.0, Z_PCB_BOT, r=0)
+    v_ant = (ant & spk).volume + (ant & batt).volume
+    good = v_ant < 0.01
+    ok &= good
+    print(f"  {'✓' if good else '✗'} 天线净空段被喇叭/电池侵入 {v_ant:.3f} mm³",
+          flush=True)
 
     # 壁厚自检：用射线法复现在线平台的「薄壁」判定（< 0.5 mm）
     import thickness_check as tc
@@ -889,8 +942,11 @@ def main():
     log(f"\n  Base 体积 {base.volume:9.1f} mm³")
     print(f"  Lid  体积 {lid.volume:9.1f} mm³")
     print(f"  外壳外形 {L.out_w:.3f} × {L.out_d:.3f} × {Z_TOP:.2f} mm")
-    print(f"  内腔 PCB 段 {L.cav[2] - L.cav[0]:.3f} × {L.cav[3] - L.cav[1]:.3f} mm"
-          f" R{L.cav_r:.3f}；前喇叭腔 {SPK_CHAMBER:.1f} 深")
+    print(f"  内腔 {L.cav[2] - L.cav[0]:.3f} × {L.cav[3] - L.cav[1]:.3f} mm"
+          f" R{L.cav_r:.3f}；板下净高 {Z_UNDER:.1f}")
+    print(f"  喇叭（平躺朝下）X {L.spk_x0:.1f}–{L.spk_x1:.1f}"
+          f"  Y {L.spk_y0:.1f}–{L.spk_y1:.1f}  Z {L.spk_z0:.1f}–{L.spk_z1:.1f}")
+    print(f"  电池仓 X {L.bay_x0:.1f}–{L.bay_x1:.1f}  Y {L.bay_y0:.1f}–{L.bay_y1:.1f}")
     print(f"  PCB 底面 z={Z_PCB_BOT:.2f}  顶盖底面 z={Z_LID_BOT:.2f}  "
           f"顶面 z={Z_TOP:.2f}")
     print(f"  螺丝 M2.5×{SCREW_LEN} ×4 + 滚花螺母 M2.5×L4.0（Ø3.5）×4")

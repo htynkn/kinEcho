@@ -17,11 +17,11 @@ RENDER.mkdir(exist_ok=True)
 # PCB 局部 → 外壳坐标的平移量，直接从 pcb_report.json + 建模参数算
 import sys
 sys.path.insert(0, str(HERE))
-from enclosure import WALL, WALL_X, CLEAR, Z_PCB_BOT, DIVIDER_T, SPK_CHAMBER  # noqa: E402
+from enclosure import WALL, WALL_X, CLEAR, Z_PCB_BOT  # noqa: E402
 
 _bb = json.loads((OUT / "pcb_report.json").read_text())["board"]["bbox"]
 DX = WALL_X + CLEAR - _bb[0]
-DY = (WALL + SPK_CHAMBER + DIVIDER_T) + CLEAR - _bb[1]
+DY = (WALL + CLEAR) - _bb[1]
 DZ = Z_PCB_BOT
 
 
@@ -178,9 +178,9 @@ BLUE = (0.24, 0.45, 0.72)
 GREEN = (0.15, 0.55, 0.30)
 YELLOW = (0.90, 0.75, 0.20)
 
-# 整体视野（装配体尺寸 99.8 × 64.2 × 38.9）
-CTR = (49.9, 32.1, 19.5)
-RAD = (58.0, 40.0, 26.0)
+# 整体视野（装配体尺寸 105.9 × 45.2 × 42.9）
+CTR = (53.0, 22.6, 21.5)
+RAD = (60.0, 29.0, 26.0)
 
 assembled = [(base, ORANGE), (pcb, GREEN), (lid, BLUE)]
 exploded = [(base, ORANGE), (translate(pcb, (0, 0, 26)), GREEN),
@@ -188,12 +188,12 @@ exploded = [(base, ORANGE), (translate(pcb, (0, 0, 26)), GREEN),
 
 fig = plt.figure(figsize=(15, 10), dpi=160, facecolor="white")
 views = [
-    (assembled, 24, 135, T("装配等轴（喇叭腔侧）", "Assembled (speaker side)")),
+    (assembled, 24, 135, T("装配等轴（喇叭端 / Type-C）", "Assembled (speaker end)")),
     (assembled, 24, 45, T("装配等轴（拨柄侧）", "Assembled (switch side)")),
     (exploded, 18, 120, T("爆炸图", "Exploded")),
     (assembled, 89, -90, T("俯视：双键窗 / 双麦孔 / 导光孔", "Top: keys / mics / LED")),
     ([(lid, BLUE)], -32, -60, T("顶盖内表面：导声管 / 立柱 / 竖筋", "Lid underside")),
-    ([(base, ORANGE)], -30, -60, T("底座：电池仓 / 喇叭托 / 螺丝柱", "Base interior")),
+    ([(base, ORANGE)], -30, -60, T("底座：喇叭仓 / 电池仓 / 螺丝柱", "Base interior")),
 ]
 for i, (parts, elev, azim, title) in enumerate(views, 1):
     ax = fig.add_subplot(2, 3, i, projection="3d")
@@ -220,12 +220,13 @@ fig.tight_layout()
 fig.savefig(RENDER / "base_bottom.png", facecolor="white")
 plt.close(fig)
 
-# 前脸：出音栅
-fig = plt.figure(figsize=(8, 5), dpi=160, facecolor="white")
+# 底面：出音栅（喇叭平躺在 -X 端，朝下出声）
+fig = plt.figure(figsize=(9, 5), dpi=160, facecolor="white")
 ax = fig.add_subplot(111, projection="3d")
-draw_view(ax, assembled, 4, -88, T("前脸出音栅", "Front grille"), CTR, RAD)
+draw_view(ax, [(base, ORANGE)], -62, -150, T("底面：出音栅 / 脚垫槽 / 螺丝沉孔",
+                                            "Bottom: grille / feet / screws"), CTR, RAD)
 fig.tight_layout()
-fig.savefig(RENDER / "front_grille.png", facecolor="white")
+fig.savefig(RENDER / "bottom_grille.png", facecolor="white")
 plt.close(fig)
 
 print(f"渲染完成 {time.time() - t0:.1f}s → {RENDER}")
