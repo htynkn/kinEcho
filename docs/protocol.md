@@ -1,0 +1,259 @@
+# KinEcho 功能设计与设备/服务端协议
+
+> 这一版（2026-11）实现的是最核心的闭环：**按住说 → 上传 → 手机听 / 手机说 → 设备亮灯 → 拍一下听**。
+> 全部代码：设备端 `firmware/kinecho_check/ap/`，服务端 `server/`，协议本文。
+
+---
+
+## 1. 设计约束（决定了下面所有取舍）
+
+| 约束 | 后果 |
+|---|---|
+| 设备无屏、只有 2 个键 + 1 颗 WS2812B | 交互只有"按住说/拍下听"，所有反馈靠灯颜色+节奏+提示音 |
+| 只有 1 颗灯，红/绿/琥珀 | 每种状态必须用不同的**颜色×节奏**组合，不能只靠颜色 |
+| BK7258 是双核 SMP（AP 跑应用 + lwip，CP 跑 Wi-Fi/BT 控制器） | 网络、音频都在 AP 侧写；DHCP 实际在 CP 完成，AP 拿到 IP 后按静态 IP 配置网卡 |
+| 断网也要能用 | 录音先落 PSRAM 再上传；上传失败只提示，不丢录音（见 §6.3） |
+| 语音只走自己家的服务器 | 纯 HTTP（局域网），无第三方 SDK；`http://<内网IP>/api/v1/...` |
+| 单条留言 10~30 秒 | 32 kHz 采集、16 kHz 存储，20 秒缓冲 = 1.25 MB PSRAM |
+
+**音频格式统一为：WAV / PCM / 16 kHz / 单声道 / 16 bit / 小端。**
+设备端采集用 32 kHz（DMIC 数字麦在这个采样率下信噪比最好），编码时 2:1 抽取到 16 kHz 再上传；
+手机端用 Web Audio 直接编 16 kHz WAV。两边格式一致，服务端**不做任何转码**，也不需要 ffmpeg。
+
+---
+
+## 2. 端到端时序
+
+### 2.1 孩子说（上行）
+
+```
+孩子按住 KEY1
+  ├─ 设备：红灯常亮；DMIC 32 kHz 采样进 PSRAM（最长 20 s）
+孩子松手
+  ├─ 设备：2:1 抽取到 16 kHz + 去直流 + 自适应增益（峰值约 70%）
+  ├─ 设备：套 44 字节 WAV 头 → POST /api/v1/messages?direction=up&device=kinecho
+  ├─ 服务端：校验 RIFF/WAVE、解析时长 → 落盘 data/kinecho/<id>.wav + 入库 → 201
+  └─ 设备：上传中不改灯 → 成功提示音（两声上行）→ 绿呼吸（如果还有没听的）
+手机网页（5 秒轮询或切回前台）
+  └─ 列表出现"孩子 · 0:06 · 未听"，点 ▶ 播放，播完自动标"已听"
+```
+
+### 2.2 父母说（下行）
+
+```
+父母在网页按住"按住说话"（16 kHz WAV，最长 30 s）
+  ├─ POST /api/v1/messages?direction=down
+  └─ 服务端：入库，pending_to_device + 1
+设备（长轮询 /inbox?wait=20 正挂着）
+  ├─ 服务端最多 250 ms 内返回新消息
+  ├─ 设备：绿呼吸 + 新消息提示音
+  ├─ 设备：立刻预取该条 WAV 到 PSRAM（打印"已下载 #N"）
+孩子拍 KEY2
+  ├─ 设备：绿灯常亮 → I2S 播放（去直流 + 增益到 85% 满量程）
+  ├─ 播完 → POST /api/v1/messages/<id>/played → 服务端标"已播"
+  └─ 队列里还有就接着等下一次拍击
+```
+
+---
+
+## 3. 接口约定
+
+- 基址：`http://<家庭服务器 IP>:8000`
+- 鉴权（三选一）：
+  `Authorization: Bearer <token>`、`X-KinEcho-Token: <token>`、`?token=<token>`
+- 所有请求 `Connection: close`（设备端 HTTP 客户端刻意不做 keep-alive）
+- 设备名（`device`）只允许 `[A-Za-z0-9_-]{1,64}`，默认 `kinecho`
+
+### 3.1 上传留言
+
+```http
+POST /api/v1/messages?direction=up&device=kinecho
+Content-Type: audio/wav
+Content-Length: 64044
+
+<RIFF....WAVEfmt ...data ....>   ← 裸 WAV 字节
+```
+
+| direction | 谁发的 | 谁会取走 |
+|---|---|---|
+| `up` | 设备（孩子） | 手机网页 |
+| `down` | 手机网页（父母） | 设备长轮询 |
+
+成功 `201`：
+
+```json
+{"ok":true,"message":{"id":12,"device":"kinecho","direction":"down","mime":"audio/wav",
+ "size":32044,"duration_ms":1000,"sample_rate":16000,"channels":1,
+ "created_at":1764312345678,"played_at":null,"audio_url":"/api/v1/messages/12/audio"}}
+```
+
+错误：`400` 空请求体 / 设备名非法，`413` 超过 2 MB，`415` 不是合法 WAV，`401` 口令不对。
+**上传失败设备端只提示不重发**（录音仍在 PSRAM 里，可当场再按一次 KEY1 重录）。
+
+### 3.2 设备长轮询
+
+```http
+GET /api/v1/device/kinecho/inbox?wait=20&after=11
+```
+
+```json
+{"ok":true,
+ "messages":[{"id":12,"device":"kinecho","direction":"down","mime":"audio/wav",
+              "size":32044,"duration_ms":1000,"sample_rate":16000,"channels":1,
+              "created_at":1764312345678,"played_at":null,
+              "audio_url":"/api/v1/messages/12/audio"}],
+ "cursor":12,"wait_ms":734,"server_time":1764312346123}
+```
+
+- `wait`：最多挂起秒数（服务端上限 30），没有新消息就返回空数组，设备立刻再发一次。
+- `after`：设备已见过的最大 id，避免重复下发。
+- 服务端筛选条件：`direction='down' AND played_at IS NULL AND deleted_at IS NULL AND id > after`。
+- 设备每 40 ms 检查一次按键：**按住 KEY1 会主动中断长轮询**，所以"想说话时按一下就录"不会被 20 秒等待卡住。
+- 预取：设备拿到新消息后立刻 `GET /api/v1/messages/12/audio` 把 WAV 拉到 PSRAM，这样拍 KEY2 时几乎零延迟。
+
+### 3.3 下载与回执
+
+```http
+GET  /api/v1/messages/12/audio        → 200 audio/wav（支持 Range，浏览器 <audio> 可直接播）
+POST /api/v1/messages/12/played       → 200 {"ok":true,...}，服务端写 played_at
+DELETE /api/v1/messages/12            → 200 {"ok":true,"id":12}（软删除 + 删文件）
+DELETE /api/v1/messages?device=kinecho  → 一键清空
+GET  /api/v1/status                   → 设备在线（90 s 内有轮询）、待播/待听条数、占用字节
+```
+
+### 3.4 服务端数据模型
+
+```sql
+messages(id, device, direction, mime, size, duration_ms, sample_rate, channels,
+         file, created_at, played_at, deleted_at)
+devices(id, last_seen, last_poll, info)
+```
+
+时间戳统一 UTC 毫秒；删除是软删除（`deleted_at`）并同时删掉 WAV 文件；
+音频文件路径 `data/<device>/<id>.wav`。
+
+---
+
+## 4. 交互设计（孩子这一端）
+
+### 4.1 按键语义
+
+| 动作 | 行为 |
+|---|---|
+| **KEY1 按住** | 立刻开始录音，红灯常亮；最长 20 s，到点自动停；松手立即停止 |
+| **KEY1 短于 0.4 s** | 当误触丢弃（闪一下绿灯），不上传 |
+| **KEY2 拍一下** | 播下一条没听过的留言；播完自动回执 |
+| **播放中拍 KEY2** | 立刻切下一条（当前这条算听过） |
+| **播放中按住 KEY1** | 立刻停并开始录音（当前这条**不**算听过，下次还会播） |
+| **没有新留言时拍 KEY2** | 重听最近一条（本地记住的那条） |
+| **KEY2 长按 ≥0.8 s** | 无条件重播**服务端最新一条**（不管之前听过没有；重启后也能用，开机时会先问一次最新 id） |
+| **有网络操作时按住 KEY1** | 中断当前请求，优先录音 |
+
+### 4.2 单灯语义（颜色 × 节奏，严格互斥）
+
+| 状态 | 颜色 | 节奏 | 说明 |
+|---|---|---|---|
+| 正在连 Wi-Fi / 重连 | 琥珀 | 慢闪 1 Hz（亮 300 ms） | 开机、掉线重连 |
+| 录音中 | 红 | 常亮 | 孩子最需要看到的"我在听你说" |
+| 上传/下载中 | 不变 | — | 网络收发不占灯（否则手机一发消息灯就乱闪） |
+| 有新留言没听 | 绿 | 呼吸 2.4 s | 待机时唯一的提示，柔和不打扰 |
+| 播放中 | 绿 | 常亮 | |
+| 出错（上传失败/服务端连不上） | 红 | 单闪 200 ms（连续失败才触发） | 只闪一下，不连续闪 |
+| 空闲无新消息 | 灭 | — | 省电，也不干扰 |
+| 操作反馈（太短/没消息） | 绿 | 单闪 150 ms | 配合提示音 |
+
+提示音（`ke_audio_beep`）：新留言=两声上行轻快音，发送成功=两声短音，出错=两声低音，无消息=单短音。
+
+### 4.3 设备端状态机（单任务顺序执行）
+
+```
+            ┌──────────────────────────────────────────────┐
+            │                 app_task 主循环               │
+            │                                              │
+  按键轮询 ─┤ KEY2 → 取下一条(必要时下载) → 播放 → 回执      │
+  (10 ms)   │ KEY1 → 录音 → WAV 编码 → 上传 → 提示音        │
+            │ 空闲 → 预取队列头 → 长轮询(20 s，可被 KEY1 打断) │
+            └──────────────────────────────────────────────┘
+```
+
+刻意**只用两个任务**：`app_task`（业务，顺序）+ `ke_led_task`（20 ms 画灯）。
+所有可能长时间阻塞的动作（`recv` 40 ms 切片、I2S 逐样点写）都带 abort 回调，
+所以不需要队列/锁/信号量，也不会因为阻塞而错过按键。
+
+---
+
+## 5. 固件实现要点（踩坑记录）
+
+| 主题 | 结论 | 代码 |
+|---|---|---|
+| WS2812B 驱动 | SDK 没有，自己用 DWT 周期计数器做纳秒延时 + 直接操作 `GPIO_CFG` bit1；24 bit 期间关中断；开机先验证 DWT 真的在计数，不计数就退回忙等 | `ke_led.c` |
+| DMIC 出数据 | 必须把 `AUD_CONFIG.bit3 (adc_en)` 置 1（与 ADC 共用 CIC 抽取链），否则 FIFO 永远空 | `ke_audio.c` `ke_audio_init()` |
+| 采样方式 | 不轮询"有没有数据"，而是看 `AUD_FIFO_ST.bit23 (DMIC_EMPTY)`，非空读一个 `AUD_DMIC_PORT` 低 16 位 | `ke_audio_record()` |
+| I2S 播放 | `I2S_GPIO_GROUP_1`（= P40/P41/P43，即原理图 I2S1）；16 bit 样点写 `uint32` 低半字，左右声道各写一次 | `ke_audio.c` `i2s_put()` |
+| 音量 | 录音编码时自适应增益到 70% 峰值，播放时再拉到 85%，小声说话也听得清 | `ke_audio_encode_wav()` / `ke_audio_play_wav()` |
+| 缓冲 | 全部用 `psram_malloc`：录音 1.25 MB + WAV 0.64 MB + 下载 2 MB | `ap_main.c` |
+| Wi-Fi | `bk_wifi_sta_set_config()` + `bk_wifi_sta_start()`，之后轮询 `bk_wifi_sta_get_link_status()` == `WIFI_LINKSTATE_STA_GOT_IP` | `ke_net.c` |
+| Wi-Fi 与蓝牙 | 本 SDK 的 `CONFIG_WIFI_ENABLE=1` 会让 `bk_bluetooth/soc/bk7236/bluetooth.c` 引用被 `#if 0` 掉的符号，编不过；本项目用不到蓝牙，配置里把 `BLUETOOTH_AP/BLUETOOTH_HOST_ONLY/BLE` 全关 | `ap/config/bk7258_ap/config` |
+| AP 侧 lwip 缺符号 | `wifi_netif_notify_sta_disconnect` 等只有 CP 侧实现，AP 侧 lwip 却引用 → 补空实现 | `ke_wifi_shim.c` |
+| HTTP 客户端 | 不用 SDK 的 httpc，自己写 ~250 行 socket 实现：响应头逐字节读、支持 Content-Length / chunked、`SO_RCVTIMEO=40 ms` 切片以便按键打断 | `ke_net.c` |
+
+---
+
+## 6. 可靠性设计
+
+### 6.1 时延预算
+
+| 环节 | 目标 | 实际预期 |
+|---|---|---|
+| 按住 KEY1 → 开始录音 | < 100 ms | 约 70 ms（长轮询最多阻塞 40 ms + 30 ms 消抖） |
+| 松手 → 服务端入库 | ≤ 2 s | 20 s 录音约 640 KB，局域网 ≈ 0.5 s |
+| 父母在网页说 → 设备亮绿灯 | ≤ 1 s | 长轮询 250 ms 轮询粒度 |
+| 拍 KEY2 → 出声 | < 300 ms | 预取命中时只有 I2S 启动 + 功放上电 30 ms |
+
+### 6.2 断线/出错
+
+- Wi-Fi 掉线：主循环发现 `!ke_net_wifi_online()` → 琥珀慢闪 + 重新 `bk_wifi_sta_connect()`。
+- 请求失败：红灯双闪 + 低音提示，1.5 s 后自愈；连续失败会 `bk_wifi_sta_disconnect()` 再连。
+- 消息不丢：设备只有在**播放完成**后才 `POST /played`；没播过的消息在服务端始终是 `played_at = NULL`，
+  设备重启（`after=0`）会重新拿到。播放被 KEY1 打断的那条也不会被标记。
+
+### 6.3 已知取舍
+
+| 取舍 | 原因 | 以后可以怎么做 |
+|---|---|---|
+| 上传失败不重试 | 20 s 语音不落 flash，重试逻辑会在弱网下反复烧 PSRAM 带宽 | 用 16 MB PSRAM 做 3 条离线队列 |
+| 本地队列最多 8 条 | RAM 里只存元数据，音频串行预取 | 队列落 PSRAM 或 flash |
+| KEY2 默认顺序播 | 与"孩子无屏幕"一致 | 已加：长按 KEY2 重播最新一条 |
+| 没有电池电量提示 | 需要先标定 BAT_ADC 分压 | `P25/ADC1` 已有硬件，加 3.3 V 低电阈值即可接进灯效表 |
+| DMIC 开机后常开（FIFO 持续采样） | 换来电"按键即录"的最小延迟，且避开了反复 init/stop 的未知风险 | 实测待机电流后，可改成录音前 `bk_aud_dmic_start()`、录完 `stop()`（探针里没验证过重复 init，需上板确认） |
+| 网页 5 s 轮询 | 不引 WebSocket，服务端保持极小 | 同机部署时换 SSE |
+
+---
+
+## 7. 文件地图
+
+```
+firmware/kinecho_check/ap/
+├── kinecho_config.h   ← 唯一需要改的文件：Wi-Fi、服务器 IP、口令、设备名、引脚
+├── ap_main.c          ← 按键/录音/上传/轮询/播放 的状态机（读这个就懂全流程）
+├── ke_audio.[ch]      ← DMIC 录音、WAV 编解码、I2S 播放、提示音
+├── ke_net.[ch]        ← Wi-Fi STA + 极简 HTTP 客户端（可中断）
+├── ke_api.[ch]        ← 4 个 KinEcho 接口 + 极小 JSON 取值
+├── ke_led.[ch]        ← WS2812B 位翻转驱动 + 灯效
+├── ke_keys.[ch]       ← 双键消抖 + 原始电平快读
+└── ke_wifi_shim.c     ← 补 AP 侧 lwip 引用的两个 CP-only 符号
+
+server/
+├── app.py / store.py  ← FastAPI + SQLite（见 server/README.md）
+├── static/            ← 手机网页（按住说话 / 列表 / 播放 / 删除）
+└── tools/             ← sim_device.py（电脑模拟设备）、gen_cert.sh（HTTPS 证书）
+```
+
+## 8. 烧板联调顺序
+
+1. 电脑上 `server/run.sh`，浏览器 `http://localhost:8000` 确认能录能放（localhost 不需要 HTTPS）。
+2. `python3 server/tools/sim_device.py listen`，网页说一句 → 终端应打印"收到 #N … 回报已播"。
+3. 改 `firmware/kinecho_check/ap/kinecho_config.h` 里的 `KE_SERVER_HOST`（本机局域网 IP）与 `KE_TOKEN`。
+4. `firmware/tools/build.sh flash`，串口看日志：应出现 `连接 Wi-Fi "315home"`、`已联网，IP=…`、`就绪`。
+5. 按住 KEY1 说一句 → 网页应出现"孩子"的留言（灯：录音时红常亮，松手后恢复待机灯效 → 提示音）。
+6. 网页按住说话 → 设备绿灯呼吸 + 提示音 → 拍 KEY2 播放。
