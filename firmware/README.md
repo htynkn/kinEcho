@@ -5,6 +5,71 @@
 
 ---
 
+## 0. 当前固件：语音留言盒（2026-11）
+
+`kinecho_check/ap/` 已经从"探针"变成了真正的应用固件：按住 KEY1 说话 → 上传自家服务器；
+长轮询收父母留言 → 绿灯呼吸；拍 KEY2 依序播放。协议与灯效语义见
+[`../docs/protocol.md`](../docs/protocol.md)。
+
+### 0.1 要改的只有一个文件
+
+`ap/kinecho_config.h`：
+
+```c
+#define KE_WIFI_SSID      "315home"
+#define KE_WIFI_PASSWORD  "sdxsdxsdxsdx"
+#define KE_SERVER_HOST    "192.168.31.48"   // 跑 server/ 那台机器
+#define KE_SERVER_PORT    8000
+#define KE_TOKEN          "dev-token"        // 与服务端 KINECHO_TOKEN 一致
+#define KE_DEVICE_ID      "kinecho"          // 与服务端 KINECHO_DEVICE_ID 一致
+```
+
+改完 `./tools/build.sh flash` 即可（烧录时按 RST，见第 4 节）。
+
+### 0.2 开 Wi-Fi 时踩到的两个 SDK 坑（配置里已经处理）
+
+1. **Wi-Fi + 蓝牙不能同时开。**
+   `CONFIG_WIFI_ENABLE=1` 会让 `ap/components/bk_bluetooth/soc/bk7236/bluetooth.c`
+   的 `bt_rf_pll_ctrl_wrapper()` 去引用被 `#if 0` 掉的一批宏/函数，直接编译失败。
+   本项目不用蓝牙，所以在 `ap/config/bk7258_ap/config` 里把
+   `BLUETOOTH_AP` / `BLUETOOTH_HOST_ONLY` / `BLE` / `*_AT_ENABLE` 全部关掉。
+
+2. **AP 侧 lwip 缺两个符号。**
+   `ap/components/lwip_intf_v2_1/.../port/net.c` 与 `src/core/ipv4/dhcp.c`
+   在 `CONFIG_WIFI_ENABLE` 下会引用 `wifi_netif_notify_sta_disconnect()` 和
+   `wifi_netif_call_status_cb_when_sta_dhcp_timeout()`，而这两支**只有 CP 侧实现**
+   （`cp/components/bk_wifi/src/wifi_netif.c`），链接必然 undefined。
+   仓库里用 `ap/ke_wifi_shim.c` 补空实现（在线状态由 `ke_net.c` 轮询
+   `bk_wifi_sta_get_link_status()`，不依赖这两个回调）。
+
+### 0.3 关键实现约定（细节见 docs/protocol.md §5）
+
+| 事项 | 做法 |
+|---|---|
+| 采样率 | DMIC 32 kHz 采集，2:1 抽取成 16 kHz WAV；上传/下载/播放统一 16 kHz |
+| DMIC 出数据 | `bk_aud_dmic_init/start` 之后必须置 `AUD_CONFIG.bit3 (adc_en)` |
+| I2S 播放 | `I2S_GPIO_GROUP_1`，16 bit 样点写 uint32 低半字，左右声道各写一次 |
+| WS2812B | 无 SDK 驱动：DWT 周期计数器做 ns 延时，直接写 GPIO 配置寄存器 bit1，24 bit 关中断 |
+| 缓冲 | 全部 `psram_malloc`：录音 1.25 MB + WAV 0.64 MB + 下载 2 MB |
+| 阻塞与按键 | 收包用 40 ms 切片 + abort 回调，长轮询/I2S 播放都能被按键立刻打断 |
+| 线程 | 只有 `app_task`（业务顺序）+ `ke_led_task`（20 ms 灯效），不用队列和锁 |
+
+### 0.4 烧板后的预期日志
+
+```
+KINE KinEcho 启动
+KE-LED led init: DWT cycle counter ok
+KE-AUD i2s init = 0
+KE-AUD dmic init=0 start=0 cfg=0x0001bb29
+KE-NET 连接 Wi-Fi "315home" …
+KE-NET sta_set_config=0 sta_start=0
+KE-NET 已联网，IP=192.168.31.50 服务端=192.168.31.48:8000
+KE-KEY keys init: KEY1=P3 KEY2=P4
+KINE 就绪：按住 KEY1 说话，拍 KEY2 听
+```
+
+---
+
 ## 1. 环境搭建
 
 ### 1.1 SDK
@@ -58,13 +123,24 @@ SDK 的构建脚本用 `/usr/bin/python3`（不是 venv 里的），Ubuntu 24.04
 ### 2.1 一条命令
 
 ```bash
-export SDK_DIR=$HOME/armino/bk_avdk_smp
-cd $SDK_DIR/projects/kinecho_check
-make bk7258 \
-  COMPILER_TOOLCHAIN_PATH=$HOME/armino/toolchain/gcc-arm-none-eabi-10.3-2021.10/bin
+cd firmware/tools
+./build.sh          # 同步仓库工程 -> SDK，然后编译
+./build.sh flash    # 编译 + 烧录（烧录时按板上 RST）
+./build.sh sync     # 只同步，不编译
 ```
 
-首次全量编译约 1~2 分钟（729 个 ninja 任务）。
+首次全量编译约 1~2 分钟（729 个 ninja 任务）。脚本做四件事：
+
+1. 若 `$SDK_DIR/projects/kinecho_check` 不存在，从 `projects/app` 模板建一份（顺带拿到 `sub.bin`）；
+2. `rsync --delete` 把 `firmware/kinecho_check/`（ap/ + cp/ + partitions/ + Makefile 等）盖过去，
+   只保留 `build/` 与 `cp/config/<chip>/sub.bin`；
+3. `make bk7258`（内部先编 CP 再编 AP，最后拼 `all-app.bin`）；
+4. 打印 CP / AP 两侧 `32K / DMIC / I2S` 的实际生效值（见 5.7）。
+
+> 直接手敲 `make` 也行，但当前 shell 里 `python3` 有可能指向 `~/.platformio/penv/bin/python3`，
+> SDK 脚本会报 `ModuleNotFoundError: click_option_group`。`build.sh` 用一个临时目录把
+> `python3` 钉到 `/usr/bin/python3` 来规避（依赖装在那儿，见 1.3）；烧录仍用 platformio 的
+> venv（pyserial 在那儿）。
 
 ### 2.2 产物
 
@@ -80,12 +156,35 @@ make bk7258 \
 > 与出厂 flash 0x0 处的内容格式完全一致 —— 它就是要写进 flash 0 地址的裸镜像。
 > `all_final_qspi_dl.bin` 多了 `QSPI_DL` 头部，是给 `bk_loader` 解析用的，手写烧录器不用它。
 
-### 2.3 新建工程
+### 2.3 工程目录（仓库即真源）
 
-```bash
-cd $SDK_DIR/projects
-cp -a app kinecho_check && rm -rf kinecho_check/build
+仓库里放的就是**完整 Armino 工程**，不再是「只放一个 ap_main.c、其余靠手动 cp 模板」：
+
 ```
+firmware/kinecho_check/
+├── CMakeLists.txt  Makefile  pj_config.mk  app.rst
+├── ap/                                  # CPU0：应用核
+│   ├── ap_main.c                        # 本项目的固件源码
+│   ├── CMakeLists.txt
+│   └── config/bk7258_ap/{config,usr_gpio_cfg.h,no_cli.config,lwipopts_custom.h,mbedtls_custom_config_file.h}
+├── cp/                                  # CPU1：通信核（BLE/Wi-Fi 控制器 + 32K 时钟源 + 电源管理）
+│   ├── cp_main.c
+│   ├── CMakeLists.txt
+│   └── config/bk7258/{config,no_cli.config,usr_gpio_cfg.h,qspi_dl.csv}
+└── partitions/bk7258/{auto_partitions.csv,ram_regions.csv}
+```
+
+**CP 也是从源码编的，`cp/config/bk7258/config` 改了真的会进固件**：`make bk7258` 会先
+`make -C cp` 再 `make -C ap`，然后 `bk_build_package.py` 把 `bk7258/app.bin`（CP）和
+`bk7258_ap/app.bin`（AP）分别按 `primary_cp_app` / `primary_ap_app` 分区拼进 `all-app.bin`。
+（`tools/build_tools/build_process/bk_sdk/bk_sdk_project.py` 里 `apps_info` 就是这么分派 `app.bin`/`app1.bin` 的。）
+
+两处**不入库**的东西：
+
+| 路径 | 原因 |
+|---|---|
+| `build/` | 编译产物，跟着 SDK 走 |
+| `cp/config/<chip>/sub.bin`（145 KB） | 只在生成 BKFIL 容器 `all_final_qspi_dl.bin` 时被 `dl_qspi.py` 引用（找不到会报 `sub.bin is not found`），**不是 CP 的编译产物**；`build.sh` 会自动从模板补 |
 
 工程名只用小写字母、数字、下划线。
 
@@ -300,12 +399,12 @@ if (!(st & AUD_DMIC_FIFO_EMPTY_MASK)) {
 
 ### 5.6 Kconfig 开关
 
-DMIC 驱动默认**不编译**，要把工程配置里打开：
+DMIC 驱动默认**不编译**，要把 AP 侧的工程配置里打开：
 
 ```bash
-# projects/<工程>/ap/config/bk7258_ap/config
+# firmware/kinecho_check/ap/config/bk7258_ap/config
 CONFIG_AUDIO=y            # 默认已开
-CONFIG_AUDIO_DMIC=y       # 需要手动开（原来是 "# CONFIG_AUDIO_DMIC is not set"）
+CONFIG_AUDIO_DMIC=y       # 需要手动开（模板里是 "# CONFIG_AUDIO_DMIC is not set"）
 ```
 
 验证是否编进固件：
@@ -316,6 +415,60 @@ nm -A --defined-only build/.../libs/*.a | grep bk_aud_dmic_init
 
 `CONFIG_I2S=y` / `CONFIG_SPI=y` 默认已开。注意 `CONFIG_SPI_DMA=1`，所以 `spi_config_t`
 里带 DMA 字段，初始化时要显式 `cfg.dma_mode = SPI_DMA_MODE_DISABLE`。
+
+### 5.7 AUD / DMIC / I2S / 32K 配置审计（本板结论）
+
+AUD、DMIC、I2S 只在 **AP** 侧有 Kconfig 菜单（`cp/` 里没有音频驱动，别去 cp 开 DMIC）：
+
+| 符号 | 侧 | 现值 | 作用 / 依赖 |
+|---|---|---|---|
+| `CONFIG_AUDIO` | AP | `y` | 音频框架总开关 |
+| `CONFIG_AUDIO_DMIC` | AP | **`y`**（模板默认 n，本项目手动开） | 编 `aud_dmic_driver.c`；`bk_aud_dmic_init()` 里**硬编码** `gpio_dev_map(GPIO_8, GPIO_DEV_DMIC1_CLK)` / `gpio_dev_map(GPIO_9, GPIO_DEV_DMIC1_DAT)`，没有引脚参数 |
+| `CONFIG_AUDIO_RING_BUFF` | AP | `y` | I2S 的依赖项 |
+| `CONFIG_I2S` | AP | `y` | NS4168 播放（`depends on AUDIO_RING_BUFF`） |
+| `CONFIG_SPI` / `CONFIG_SPI_DMA` | AP | `y` / `1` | WS2812B 用 SPI0_MOSI |
+
+**32K 才是真正会跟 DMIC 打架的那一组**。这颗芯片把「外部 32.768 kHz 晶振」和 DMIC1
+放在同一对脚上：`GPIO_8 = 32K_XO / DMIC1_CLK`，`GPIO_9 = 32K_XI / DMIC1_DAT`
+（`ap/middleware/soc/bk7258_ap/soc/gpio_map.h`）。本板没焊 32K 晶振，所以必须让两侧都
+**不要**走外部 32K：
+
+| 符号 | 模板默认(AP/CP) | 本项目(AP/CP) | 说明 |
+|---|---|---|---|
+| `CONFIG_EXTERN_32K` | n / n | n / n | 主开关「用外部 32k 晶振」 |
+| `CONFIG_LPO_SRC_26M32K` | n / n | n / n | 打开会把 26M 分频当 32K（不占脚，但 26M 常开） |
+| `CONFIG_EXTERN_32K_PIN_MULT` | n / n | n / n | 打开才会把 GPIO **复用**成 `GPIO_DEV_CLK_32K_XO/XI`（`pm_clk_32k_source_switch()`） |
+| `CONFIG_LPO_MP_A_FORCE_USE_EXT32K` | n / **y** | n / **n** | **模板在 CP 侧默认 y**：芯片是 MP_A 时无条件返回 `PM_LPO_SRC_X32K` |
+| `CONFIG_BLUETOOTH_SUPPORT_LPO_ROSC` | - / **n** | - / **y** | 告诉 BLE 控制器 32K 来自 RC（`bt_feature_config.c: _support_lpo_rosc`） |
+| `CONFIG_ROSC_CALIB_SW` | n / y | n / y | 软件校准 RC32K，走 ROSC 时必须要 |
+| `CONFIG_DEFAULT_LPO_SRC` | 2 / 2 | 2 / 2 | 2 = `PM_LPO_SRC_ROSC`（`cp/include/modules/pm.h` 枚举顺序 DIVD=0/X32K=1/ROSC=2） |
+
+为什么 `LPO_MP_A_FORCE_USE_EXT32K` 必须关（而不是只关 `EXTERN_32K`）：
+
+1. `bk_clk_32k_customer_config_get()`（`cp/middleware/driver/pwr_clk/pwr_clk.c`）里，
+   这个宏为 y 且 chip id 命中 `PM_CHIP_ID_MP_A` 时**直接**返回 `PM_LPO_SRC_X32K`，
+   完全绕过 `CONFIG_EXTERN_32K`；
+2. CP 启动时 `sys_hal_config_32k_source_default()`（`cp/middleware/soc/bk7258/hal/sys_pm_hal.c`）
+   一旦看到 X32K，就会执行 `sys_ll_set_ana_reg5_en_xtall(1)` + 改 `itune_xtall`，
+   即**打开外部 32K 晶振的模拟驱动**，并把 buck 时钟切成外部 32K；
+3. 这一套是**模拟域**开关，`CONFIG_EXTERN_32K_PIN_MULT`（数字引脚复用）关着也照开不误 ——
+   于是 GPIO8/9 上同时挂着「32K 晶振驱动器」和「DMIC 时钟/数据」，寄生电容、上下拉、
+   idle 电流全都影响 PDM 波形。
+
+改完 `build.sh` 会在编译结束时打印核对行，两边都应是：
+
+```
+CP: EXTERN_32K=n EXTERN_32K_PIN_MULT=n LPO_MP_A_FORCE_USE_EXT32K=n LPO_SRC_26M32K=n AUDIO_DMIC=n I2S=n
+AP: EXTERN_32K=n EXTERN_32K_PIN_MULT=n LPO_MP_A_FORCE_USE_EXT32K=n LPO_SRC_26M32K=n AUDIO_DMIC=Y I2S=Y
+```
+
+副作用提醒：32K 走 RC 后，`rtos_delay_milliseconds()` / RTC 时基的精度取决于
+`ROSC_CALIB_SW` 的校准周期，别再拿它当毫秒级标尺去卡软件 PDM 的时序（7.3 的坑都在这上面）。
+
+另一个易踩点：AP 模板的 `usr_gpio_cfg.h` 里 `GPIO_9` 登记的默认第二功能是
+`GPIO_DEV_I2S1_DOUT`（带 `GPIO_SECOND_FUNC_DISABLE`，上电不映射）。DMIC 驱动初始化的
+时候会先 `gpio_dev_unmap()` 再映射成 `DMIC1_DAT`，所以不冲突；但**别在应用里再**
+`gpio_dev_map(GPIO_9, GPIO_DEV_I2S1_DOUT)`，那等于把 DMIC 数据线抢走。
 
 ---
 
@@ -402,20 +555,112 @@ MEMS 麦都会剧烈响应。**结论：声学通路没有把声音传给 MEMS �
 
 ### 7.2 DMIC 外设不输出时钟（SDK/芯片层问题，未解决）
 
-这是本次最花时间的坑，记录清楚避免重复踩：
+> **权威记录已移到 [`docs/dmic-findings.md`](docs/dmic-findings.md)**（全部原始寄存器值、串口片段、
+> 万用表读数、被排除项、疑点清单、下一步思路）。给 FAE 的问题报告在
+> [`docs/beken-dmic-report.md`](docs/beken-dmic-report.md)。本节保留历史过程记录。
+>
+> ## ✅ 2026-11-28 晚 已解决：DMIC 可用，回放清晰
+>
+> **根因**：`AUD_CONFIG.bit3 (adc_en)` 必须为 1 —— DMIC 与模拟 ADC 共用同一条 CIC/抽取链，
+> 而 `bk_aud_dmic_init()` 只置 `dmic_en`，导致数字链不跑（FIFO 空、GPIO8 无时钟、ADK 路径 `filled=0`）。
+>
+> **可用配方（已实测出声、回放清晰）**：
+> ```c
+> aud_dmic_config_t cfg = DEFAULT_AUD_DMIC_CONFIG();
+> cfg.samp_rate = 32000;          /* 16k → PDM 1.024MHz 落在 LMD2718T 死区，别用 */
+> cfg.dmic_chl  = AUD_DMIC_CHL_LR;
+> cfg.clk_src   = AUD_CLK_APLL;
+> bk_aud_dmic_init(&cfg);
+> bk_aud_dmic_start();
+> *(volatile uint32_t *)(0x47800000u + 0xC0) |= (1u << 3);   /* ← 关键补丁：adc_en = 1 */
+> /* 读 0x4780004C：bit[15:0]=L, bit[31:16]=R；用 FIFO_STATUS bit23(DMIC_EMPTY) 门控读取 */
+> ```
+>
+> **另外两条坑**：① I2S（`data_length=16`）取 32bit 字的**低 16 位**，写高半字会完全没声音；
+> ② 别用 16 kHz（PDM CLK 1.024 MHz 在数据表死区）。
+>
+> 下面所有"AUD 没时钟 / 芯体不换能"的结论**均已作废**，完整过程见
+> [`docs/dmic-findings.md`](docs/dmic-findings.md)，给上游的反馈见
+> [`docs/beken-dmic-report.md`](docs/beken-dmic-report.md)。
+>
+### 7.2.1 DMIC 排查总表（2026-11-28 收尾，全部实测）
 
-| 检查 | 结果 |
-|---|---|
-| `bk_aud_dmic_init()` / `bk_aud_dmic_start()` 返回 | 都是 0（成功）|
-| `AUD_AUDIO_CONFIG`(0x478000C0) | `apll_sel=1  dmic_en=1  cic_sel=2  dig_div=11或23` **配置全对** |
-| FIFO 状态 | `0x00A0F000`（EMPTY + NEAR_EMPTY），入口恒空 |
-| `AUD_DMIC_FPORT`(0x4780004C) | 裸读 200/400 次全为 `0x00000000` |
-| DMA 搬运 | `non-zero=0/512`，也拿不到数据 |
-| **万用表测 R7（DMIC 使能后）** | **恒定 3V** → **DMIC 根本没有输出时钟** |
+**环境**：SDK `release/v3.1.1.9`（HEAD `c3b560f`，2026-04-30 DAILY，[Gitee 镜像](https://gitee.com/bekencorp/bk_avdk_smp)）；
+上游只有 `release/v3.0.1` / `release/v3.1.1` / `release/v4.0.1` 三个分支，**v4.0.1 只支持 BK7259**。
+工具链 gcc-arm-none-eabi 10.3-2021.10。
 
-配置位全部正确落地、DMIC 使能位置 1，但引脚上没有时钟——说明 APLL 未锁定，或
-BK7258 上 DMIC 时钟输出还有未满足的闸门条件。同理，32kHz 采样率（对应 2.048MHz）
-也一样。
+| # | 检查项 | 实测结果 | 判定 |
+|---|---|---|---|
+| 1 | GPIO8/9 第二功能 | `mux8=3 mux9=3`（= DMIC1_CLK / DMIC1_DAT） | ✅ 复用生效 |
+| 2 | `gpio_dev_map()` 返回值 | 8/9 均 0 | ✅ 没有 `GPIO_INTERNAL_USED` |
+| 3 | GPIO8 pad 配置 | `cfg=0x48`（2func=1 out_dis=1），与能出波的 I2S 脚 GPIO40 `0x148` 同构 | ✅ pad 正常 |
+| 4 | `AUD_CONFIG`(0x478000C0) | 32k `0x0000bb00`（apll_sel=1 dmic_en=1 cic=2 div=11）；16k `0x00017b00`；XTAL 源 `0x0000ba00` | ✅ 配置正确 |
+| 5 | `AUD_CLK_CONTROL`(0x47800008) | bit0 两种极性都试：`0x1`（复位保持）与 `0x0`（释放） | ✅ 不是复位问题 |
+| 6 | 时钟门控 `aud_cken`(SYS+0x30 bit30) | 可写、回读=1；`bk_pm_clock_ctrl(AUDIO,UP)`=0；power vote=0 | ✅ 门控已开 |
+| 7 | 音频时钟源 `cksel_aud`(CLK_DIV1 bit25) | =1 → APLL；也试过 =0 → 26M | ✅ 两种源都试过 |
+| 8 | `ana_reg5` bit13 `pwdaudpll` | =0（PLL 已上电），`ana_reg5=0x6c0f876c` | ✅ PLL 上电 |
+| 9 | DMIC FIFO | 恒 `0x00A0F000`/`0x0080F000`（EMPTY+NEAR_EMPTY），`DMIC_FPORT` 恒 0 | ❌ 一个样点都没有 |
+| 10 | **DTMF 发生器（纯内部数字）** | `dtmf_init/start=0`，FIFO 也恒空 | ❌ **AUD 数字块整体没跑** |
+| 11 | CP 核对照 | CP 与 AP 读到同一套寄存器、同一状态（`CLK_EN=0xc7018094`）；CP 自己置位后依旧空 | ✅ 不是跨核权限 |
+| 12 | CP 侧音频可编译性 | 缺 `aud_hal.c/h`；`uac_driver.c` 依赖 USB 组件；Kconfig 未 source audio | ❌ CP 音频是半成品 |
+| 13 | SDK 升级 v4.0.1 | 只支持 bk7259；V2 驱动删掉 DMIC（`AUDIO_DMIC depends on AUD_DRIVER_V1`）；V1 与我们的版本功能一致 | ❌ 升级无用 |
+| 14 | 官方 3.x example 是否有 DMIC | 全 SDK 只有我们开了 `AUDIO_DMIC=y`；唯一实现是 `onboard_dual_dmic_mic_stream`（被 `bk_voice_service` 用，默认 `CONFIG_ADK_ONBOARD_DUAL_DMIC_MIC_STREAM=n`） | ℹ️ 无现成示例 |
+| 15 | 走官方 ADK 组件 | `onboard_dual_dmic_mic_stream_init()` **成功**；但 `audio_element_run()` 只到 `AEL_STATE_INIT(1)`，元素 `open` 回调没跑 → `AUD_CFG=0x00017901`，**bit9 dmic_en=0** | ⚠️ 调用方式问题（需 `audio_pipeline_run()`） |
+| 16 | ADK 下单元素 pipeline | `audio_pipeline_link()` 只给"非链尾"建输出端口 → 单元素时 `get_output_port()` 返回 NULL，需自建 `ringbuf_port_init()` 并 `audio_element_set_output_port()` | ℹ️ API 用法 |
+| 17 | 官方路径的复位位 | ADK 跑起来时 `AUD_CLK_CTRL=0x00000001`（soft_reset 仍按着）：`bk_aud_driver_init()` 在 `CONFIG_SOC_BK7236XX` 分支置位后没人清 | ⚠️ SDK 疑似遗漏 |
+
+#### 官方 ADK 路径最终复测（pipeline_run + DMA，2026-11-28 收尾）
+
+按官方用法把链路真正跑起来（`audio_pipeline_init/register/link` → 自建 ringbuf 输出端口 →
+`audio_pipeline_run()`），实测：
+
+| 试验 | 配置 | 结果 |
+|---|---|---|
+| A0 | 16 kHz，`pipeline_run` 后 `state=3(RUNNING)`、`AUD_CFG=0x00017b01`（**dmic_en=1**, div=23 → PDM CLK 1.024 MHz） | `filled=0`，FIFO `0x00a0f000`，`DPORT=0` |
+| A | 32 kHz（`set_samp_rate` 生效，div 23→11 → PDM CLK **2.048 MHz**，在数据表 Standard Mode 内） | 仍然 `filled=0`、FIFO 空 |
+| B | 32 kHz + 手动清 `AUD_CLK_CTRL` bit0（释放 soft_reset） | 仍然空（但 `FIFO_ST` 从 `0x00a0f000` 变 `0x0080f000`，说明复位位确实影响状态寄存器） |
+| C | 请求 8 kHz | `set_samp_rate(8000)` 驱动**不支持**（只打 error，div 不变，仍是 2.048 MHz） |
+
+**要点**：`audio_element_run()` 单独调用只会把元素停在 `AEL_STATE_INIT(1)`，元素的 `open`
+回调（里面才 `bk_aud_dmic_start()`）不会执行 —— 必须用 `audio_pipeline_run()`。改用 pipeline 后
+`dmic_en` 确实变 1，但 **FIFO/DMA 依旧一个样点都没有**。
+
+另：驱动支持的采样率只有 `11025/12000/16000/22050/24000/32000/44100/48000`，
+其中 16 kHz 对应 PDM CLK = **1.024 MHz，正好落在 LMD2718T 数据表的 900 kHz~1.3 MHz 死区**；
+真正合规的档位是 32k(2.048M)/44.1k(2.822M)/48k(3.072M)。
+
+**软件侧可写项已被逐一排除**（1~8、11）。剩下的只可能是芯片/SDK 组合问题，
+即"AUD 数字块（ADC/DMIC/DTMF 共用）没有工作时钟"。
+
+**万用表判定（2026-11-28，DMIC ON/OFF 交替固件下实测）**：
+
+| 测点 | 读数 | 含义 |
+|---|---|---|
+| R7（DMIC_CLK / GPIO8） | **3 V（静止）** | `dmic_en=1`、div=11（应为 2.048 MHz）时仍无时钟 → **AUD 没把这根脚驱动起来** |
+| R9（DMIC_DAT / GPIO9） | 1.6 V | ≈VDD/2，一个 50% 占空信号的平均值（说明万用表能测出"高频 50%"），但结合 CLK 静止 → 更可能是线悬空/半驱动 |
+
+方法学补充：万用表 DC 档带宽远低于 MHz，量 2 MHz 方波得到的是平均值 ≈VDD/2 ≈1.6 V；
+R9 的 1.6 V 恰好证明这个方法有效。因此 R7 的 3 V 是**可信的"无时钟"结论**，不是测量手段问题。
+
+→ 结合"DTMF 也不出样点"，可以定论：**BK7258 的 AUD 数字块在本 SDK 下没有工作时钟**，
+不是麦克风、不是接线、不是引脚复用、不是我们的调用方式。
+
+**硬件侧（7.1 的结论仍成立）**：3.3V 正常、DMIC_CLK 均值 1.31V（占空比约 40%）、DATA 均值 1.49V、
+DATA 密度随内部上下拉在 47%/51% 间变化（推挽但偏弱）；软件 PDM（408 kHz 位翻转）能读到
+约 5% 的恒定密度偏移，但吹气/说话/拍手**毫无变化** → 芯体本身不换能（声孔堵塞或受热损伤）。
+
+**下一步（按性价比）**：
+1. 用 `audio_pipeline_run()` 重跑官方 ADK 路径，确认 `dmic_en` 变 1 后有没有数据（本轮最后一步）；
+2. 找 Beken 支持要 BK7258 的 DMIC 官方 demo / 寄存器补丁；
+3. 示波器量 GPIO8（DMIC 使能后是否真有 2.048 MHz 方波）；
+4. 换麦复测声学响应（硬件侧，独立于上面所有软件结论）。
+
+**下面这段是当天更早的分析，保留作过程记录：**
+
+**下一步（固件已写好，就等烧录）：** 在 `bk_aud_dmic_start()` 之后把
+`AUD_CLK_CONTROL` 清 0（并再补一次 1→0 复位脉冲做对照），然后重新下发采样率 + start，
+再读 FIFO。固件里的 `[7]` 阶段就是这个试验，同时还临时打开 pad 输入位去统计
+GPIO8/9 的跳变数（`in_en` 原本是 0，直接读 bit0 永远是 0，读不到东西）。
 
 **未继续深挖，因为绕开它也能验证硬件**（见 7.3）。若后续要修，方向：查 APLL 锁定
 状态、`sys_drv_aud_select_clock` 与 DMIC 时钟闸门，或换更新的 Armino 版本。
@@ -441,8 +686,32 @@ BK7258 上 DMIC 时钟输出还有未满足的闸门条件。同理，32kHz 采�
 ```
 firmware/
 ├── README.md                 # 本文
-├── kinecho_check/ap_main.c   # 焊接验证 demo 源码（放回 projects/kinecho_check/ap/ 即可编译）
+├── kinecho_check/            # 完整 Armino 工程（ap/ + cp/ + partitions/），见 2.3
+│   ├── ap/
+│   │   ├── ap_main.c                    # 主程序：按键/录音/上传/长轮询/播放 状态机
+│   │   ├── ke_audio.[ch]                # DMIC 录音、WAV 编解码、I2S 播放、提示音
+│   │   ├── ke_net.[ch]                  # Wi-Fi STA + 可中断的极简 HTTP 客户端
+│   │   ├── ke_api.[ch]                  # 服务端 4 个接口 + 极小 JSON 取值
+│   │   ├── ke_led.[ch]                  # WS2812B（DWT 精确时序）+ 灯效
+│   │   ├── ke_keys.[ch]                 # 双键消抖 + 原始电平快读
+│   │   ├── ke_wifi_shim.c               # 补 AP 侧 lwip 引用的 CP-only 符号
+│   │   ├── kinecho_config.h             # ★ 唯一要改的文件：Wi-Fi/服务器/口令/引脚
+│   │   └── config/bk7258_ap/config      # AP 侧 Kconfig（AUDIO_DMIC=I2S/WIFI=y 在这里）
+│   ├── cp/
+│   │   ├── cp_main.c                    # CPU1 入口：拉起 CPU1（改模板即可，一般不动）
+│   │   └── config/bk7258/config         # CP 侧 Kconfig（32K 相关只在这里改，见 5.7）
+│   └── partitions/bk7258/*.csv          # flash / ram 分区表
+├── docs/
+│   ├── dmic-findings.md      # DMIC/AUD 排查全记录（权威，含全部原始数据）
+│   └── beken-dmic-report.md  # 给 Beken/FAE 的问题报告（可直接发）
+├── probes/                   # 排查用探针固件（拷成 ap/ap_main.c 即可编）
+│   ├── 1_regdiag_main.c      # 寄存器级自检 + 5 组 A/B
+│   ├── 2_bisect_heartbeat_main.c  # 极简心跳（二分用）
+│   └── 3_dmic_stream_main.c  # 官方 ADK stream 探针 + DMIC 开关交替（万用表用）
 └── tools/
+    ├── build.sh              # 同步仓库工程到 SDK + 编译（+ 烧录 / 只同步）
     ├── bk_flash.py           # BK7258 UART 烧录器（带解保护 + 时间戳日志）
-    └── bk_probe.py           # 只读诊断：读 flash、查状态寄存器、判断 8M/16M
+    ├── bk_probe.py           # 只读诊断：读 flash、查状态寄存器、判断 8M/16M
+    ├── cap.py                # 复位后第一时间抓串口（抢启动日志）
+    └── mon.py                # 串口日志抓取
 ```

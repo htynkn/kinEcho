@@ -1,0 +1,3 @@
+make bk7258 PROJECT=kinecho_check
+make bk7257 PROJECT=kinecho_check
+make bk7258 PROJECT=kinecho_check BK_CONFIG_FILE=no_cli

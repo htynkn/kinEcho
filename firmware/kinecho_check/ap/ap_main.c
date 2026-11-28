@@ -1,237 +1,541 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * KinEcho 麦克风：密度包络实时打印（客观判断有没有声学响应）
+ * KinEcho 主程序：语音留言盒的全部交互都在这个文件里。
  *
- * 每 10ms 统计一次 PDM 比特密度（约 4080 比特/窗，噪声 ±0.4%），
- * 打印相对 50% 的偏离（单位 0.01%）：
- *   安静 -> 数字在 ±40 内随机抖动（纯噪声）
- *   说话 -> 数字明显变大（±100 以上），并伴随 LED 变绿
+ * 交互约定（无屏幕，纯盲操）：
+ *   KEY1 按住 → 录音（红灯常亮），松手 → 上传（不改变灯）→ 提示音
+ *   KEY2 拍一下 → 播放下一条没听的留言（绿灯常亮）；播放中再拍 → 切下一条
+ *   没有新留言时拍 KEY2 → 重听最近一条
  *
- * CLK 用 GPIO 直接翻转，约 408kHz（规格 150~4800kHz），占空比补到 ~50%。
+ * 线程模型（刻意做简单，只有一个业务任务 + 一个灯效任务）：
+ *   app_task：按键 → 录音/上传 → 长轮询 → 下载 → 播放，全部顺序执行；
+ *             所有可能长时间阻塞的地方（收包、放音）都接受 abort 回调，
+ *             按键能立刻打断，所以不需要多任务同步。
+ *   led_task：20 ms 一拍，只读状态画灯。
  */
 #include "bk_private/bk_init.h"
 #include <components/system.h>
 #include <os/os.h>
 #include <os/mem.h>
 #include <driver/gpio.h>
-#include <driver/spi.h>
-#include <driver/i2s.h>
-#include <driver/uart.h>
 
-bk_err_t gpio_dev_map(gpio_id_t gpio_id, gpio_dev_t dev);
-bk_err_t gpio_dev_unmap(gpio_id_t gpio_id);
+#include "kinecho_config.h"
+#include "ke_led.h"
+#include "ke_keys.h"
+#include "ke_audio.h"
+#include "ke_net.h"
+#include "ke_api.h"
 
-#define TAG "MICENV"
+#define TAG "KINE"
 
-#define KIN_WS2812   GPIO_16
-#define KIN_AMP_CTRL GPIO_19
-#define KIN_DMIC_CLK 8
-#define KIN_DMIC_DAT 9
+#define KE_WAIT_SECONDS      20                     /* 长轮询挂起时间 */
+#define KE_REC_MAX_SAMPLES   (KE_MIC_RATE * KE_REC_MAX_MS / 1000)
+#define KE_REC_MIN_SAMPLES   (KE_MIC_RATE * KE_REC_MIN_MS / 1000)
+#define KE_WAV_MAX_BYTES     (KE_AUDIO_RATE * KE_REC_MAX_MS / 1000 * 2 + 64)
 
-#define GPIO_REG_BASE 0x44000400u
-#define GPREG(n)      (GPIO_REG_BASE + ((n) << 2))
+/* ---------------------------------------------------------------- 全局状态 */
 
-#define F_MIN_KHZ 150
-#define F_MAX_KHZ 4800
+static int16_t *s_rec_pcm;      /* PSRAM：32 kHz 录音缓冲 */
+static uint8_t *s_rec_wav;      /* PSRAM：16 kHz WAV 成品 */
+static uint8_t *s_dl_buf;       /* PSRAM：下载下来的留言 WAV */
+static int s_dl_len;            /* 已下载字节数 */
+static int s_dl_id;             /* 已下载对应的消息 id，0 = 空 */
 
-static volatile uint32_t *s_clk, *s_dat;
-static uint32_t s_clk_hi, s_clk_lo, s_k;
-static uint32_t s_win_cycles = 4080;    /* 10ms 对应的 CLK 周期数 */
+static ke_msg_t s_queue[KE_MAX_QUEUE];
+static int s_queue_n;
+static int s_cursor;            /* 已见过的最大 id，长轮询游标 */
+static int s_last_played_id;    /* 上一次播过的 */
+static int s_newest_id;         /* 服务端这个设备最新一条（不管听过没有） */
 
-static void led_init(void)
+/* KEY2 长按 = 重播最新一条（不管听过没有） */
+#define KE_KEY2_LONG_MS   800
+static bool s_k2_waiting;       /* 已按下，正在等"短按 / 长按"判定 */
+static uint32_t s_k2_press_ms;
+/* 播放是"按住 KEY2"触发的：要等这根手指松开后，KEY2 才能再当"切歌"用，
+ * 否则按下那一刻就会把自己的播放判成"被打断" */
+static bool s_play_ignore_key2;
+
+static volatile bool s_play_cut_by_key2;
+/* 开机时如果 KEY1 就是低电平（接线/极性不对、或轴卡住），
+ * 绝不能直接开始录音——先要看到一次"松开"，之后才接受按下。 */
+static bool s_key1_armed;
+
+/* ---------------------------------------------------------------- 队列 */
+
+static bool queue_contains(int id)
 {
-	gpio_dev_unmap(KIN_WS2812);
-	gpio_dev_map(KIN_WS2812, GPIO_DEV_SPI0_MOSI);
-	bk_spi_driver_init();
-	spi_config_t c = {0};
-	c.role = SPI_ROLE_MASTER; c.bit_width = SPI_BIT_WIDTH_8BITS;
-	c.polarity = SPI_POLARITY_LOW; c.phase = SPI_PHASE_1ST_EDGE;
-	c.wire_mode = SPI_3WIRE_MODE; c.bit_order = SPI_MSB_FIRST; c.baud_rate = 2400000;
-#if (CONFIG_SPI_DMA)
-	c.dma_mode = SPI_DMA_MODE_DISABLE;
-#endif
-	bk_spi_init(SPI_ID_0, &c);
-}
-
-static void led_set(uint8_t r, uint8_t g, uint8_t b)
-{
-	uint8_t o[9] = {0}; uint32_t v = ((uint32_t)g << 16) | ((uint32_t)r << 8) | b;
-	int k = 0;
-	for (int i = 23; i >= 0; i--) {
-		int one = (v >> i) & 1, bits[3] = {1, one, 0};
-		for (int j = 0; j < 3; j++) { if (bits[j]) o[k >> 3] |= (0x80 >> (k & 7)); k++; }
+	for (int i = 0; i < s_queue_n; i++) {
+		if (s_queue[i].id == id) {
+			return true;
+		}
 	}
-	bk_spi_write_bytes(SPI_ID_0, o, sizeof(o));
-	rtos_delay_milliseconds(1);
+	return false;
 }
 
-/* 极简数字转字符串，避免引入 stdio */
-static int put_uint(char *p, uint32_t v, int width)
+static void queue_remove(int id)
 {
-	char t[12];
-	int n = 0;
-	if (v == 0) t[n++] = '0';
-	while (v) { t[n++] = '0' + (v % 10); v /= 10; }
-	int pad = width - n;
-	int o = 0;
-	while (pad-- > 0) p[o++] = ' ';
-	while (n) p[o++] = t[--n];
-	return o;
-}
-
-static void mic_pins_init(void)
-{
-	gpio_dev_unmap(KIN_DMIC_CLK);
-	bk_gpio_disable_input(KIN_DMIC_CLK);
-	bk_gpio_disable_pull(KIN_DMIC_CLK);
-	bk_gpio_enable_output(KIN_DMIC_CLK);
-	bk_gpio_set_output_low(KIN_DMIC_CLK);
-
-	gpio_dev_unmap(KIN_DMIC_DAT);
-	bk_gpio_disable_output(KIN_DMIC_DAT);
-	bk_gpio_disable_pull(KIN_DMIC_DAT);
-	bk_gpio_enable_input(KIN_DMIC_DAT);
-
-	s_clk = (volatile uint32_t *)GPREG(KIN_DMIC_CLK);
-	s_dat = (volatile uint32_t *)GPREG(KIN_DMIC_DAT);
-	uint32_t c = *s_clk;
-	s_clk_hi = c | 0x2u;
-	s_clk_lo = c & ~0x2u;
-}
-
-static inline void burn_k(uint32_t k) { while (k--) __asm__ volatile("nop;nop;nop;nop"); }
-static inline void burn_hi_extra(void)
-{
-	for (int i = 0; i < 2; i++) __asm__ volatile("nop;nop;nop;nop");
-}
-
-static uint32_t freq_khz(uint32_t k)
-{
-	volatile int d = 0;
-	uint32_t t0 = rtos_get_time();
-	for (int i = 0; i < 20000; i++) {
-		*s_clk = s_clk_hi; burn_k(k); burn_hi_extra();
-		d += (*s_dat & 0x1u);
-		*s_clk = s_clk_lo; burn_k(k);
-		d += (*s_dat & 0x1u);
+	int w = 0;
+	for (int i = 0; i < s_queue_n; i++) {
+		if (s_queue[i].id != id) {
+			s_queue[w++] = s_queue[i];
+		}
 	}
-	uint32_t dt = rtos_get_time() - t0;
-	return 20000u / (dt ? dt : 1);
+	s_queue_n = w;
 }
 
-static bk_err_t speaker_init(void)
+static bool queue_add(int id, int duration_ms, int size)
 {
-	bk_err_t ret;
-	gpio_dev_unmap(KIN_AMP_CTRL);
-	bk_gpio_disable_input(KIN_AMP_CTRL);
-	bk_gpio_enable_output(KIN_AMP_CTRL);
-	bk_gpio_set_output_high(KIN_AMP_CTRL);
-	ret = bk_i2s_driver_init();
-	i2s_config_t cfg = DEFAULT_I2S_CONFIG();
-	cfg.samp_rate = I2S_SAMP_RATE_8000;
-	ret |= bk_i2s_init(I2S_GPIO_GROUP_1, &cfg);
-	if (ret == BK_OK) { bk_i2s_set_role(I2S_ROLE_MASTER); bk_i2s_enable(I2S_ENABLE); }
-	return ret;
-}
-
-/* 一个 10ms 窗口：返回相对 50% 的偏离（0.01% 单位），高/低相位各一个 */
-static void window(int *dh, int *dl)
-{
-	uint32_t oh = 0, ol = 0;
-	for (uint32_t i = 0; i < s_win_cycles; i++) {
-		*s_clk = s_clk_hi; burn_k(s_k); burn_hi_extra();
-		oh += (*s_dat & 0x1u) ? 1 : 0;
-		*s_clk = s_clk_lo; burn_k(s_k);
-		ol += (*s_dat & 0x1u) ? 1 : 0;
+	if (id <= 0 || queue_contains(id) || s_queue_n >= KE_MAX_QUEUE) {
+		return false;
 	}
-	int a = (int)(oh * 10000 / s_win_cycles) - 5000;
-	int b = (int)(ol * 10000 / s_win_cycles) - 5000;
-	*dh = a < 0 ? -a : a;
-	*dl = b < 0 ? -b : b;
+	s_queue[s_queue_n].id = id;
+	s_queue[s_queue_n].duration_ms = duration_ms;
+	s_queue[s_queue_n].size = size;
+	s_queue_n++;
+	return true;
 }
 
-static void env_task(void *arg)
+/* ---------------------------------------------------------------- 中断回调 */
+
+/* 录音/播放时被打断：KEY1 一律优先（要说话），KEY2 用来切歌。
+ * 只有在"见过松开（armed）"之后才算数，否则引脚误读低电平会让长轮询
+ * 每 40 ms 被自己打断一次，变成空转。 */
+static bool s_key2_armed;
+/* 阻塞期间（长轮询/播放）看到过的按下，回到主循环再补处理。
+ * 没有这个锁存，"拍一下 KEY2"如果正好落在 20 s 长轮询里就会被吃掉。 */
+static volatile bool s_tap_pending[KE_KEY_COUNT];
+
+static int abort_on_key1(void)
 {
-	BK_LOGI(TAG, "\r\n==========================================\r\n");
-	BK_LOGI(TAG, "  麦克风密度包络（每 10ms 一个数，单位 0.01%% 偏离）\r\n");
-	BK_LOGI(TAG, "  安静 -> 数字在 40 上下跳；说话 -> 明显变大\r\n");
-	BK_LOGI(TAG, "==========================================\r\n");
+	if (s_key1_armed && ke_key_raw_down(KE_KEY_1)) {
+		s_tap_pending[KE_KEY_1] = true;
+		return 1;
+	}
+	return 0;
+}
 
-	led_init(); led_set(35, 35, 0);
-	mic_pins_init();
-	speaker_init();
+static int abort_on_any_key(void)
+{
+	int hit = 0;
+	if (s_key1_armed && ke_key_raw_down(KE_KEY_1)) {
+		s_tap_pending[KE_KEY_1] = true;
+		hit = 1;
+	}
+	if (s_key2_armed && ke_key_raw_down(KE_KEY_2)) {
+		s_tap_pending[KE_KEY_2] = true;
+		if (!s_play_ignore_key2) {
+			s_play_cut_by_key2 = true;
+			hit = 1;
+		}
+	}
+	return hit;
+}
 
-	/* 标定最快可用频率 */
-	uint32_t bk = 0xFFFFFFFF, bkhz = 0;
-	for (uint32_t k = 0; k <= 8; k++) {
-		uint32_t khz = freq_khz(k);
-		if (khz >= F_MIN_KHZ && khz <= F_MAX_KHZ) {
-			bk = k; bkhz = khz;   /* 取最快的（k 最小） */
+/* ---------------------------------------------------------------- 录音上传 */
+
+static void on_key1_pressed(void)
+{
+	KE_LOG("KEY1 按下，开始录音\r\n");
+	if (!ke_key_raw_down(KE_KEY_1)) {
+		KE_LOG("按下瞬间读到高电平，忽略\r\n");
+		return;
+	}
+	ke_led_set_state(KE_LED_REC);
+
+	int n = ke_audio_record(s_rec_pcm, KE_REC_MAX_SAMPLES);
+	int ms = n * 1000 / KE_MIC_RATE;
+	KE_LOG("录音结束：%d 样点 / %d ms\r\n", n, ms);
+
+	if (n < KE_REC_MIN_SAMPLES) {
+		KE_LOG("太短，丢弃\r\n");
+		ke_led_flash_green();
+		return;
+	}
+
+	int wav_len = ke_audio_encode_wav(s_rec_pcm, n, s_rec_wav, KE_WAV_MAX_BYTES);
+	if (wav_len <= 0) {
+		KE_LOG("WAV 编码失败 %d\r\n", wav_len);
+		ke_led_flash_red();
+		ke_audio_beep(KE_BEEP_ERR);
+		return;
+	}
+
+	if (!ke_net_wifi_online() && !ke_net_wifi_connect(15000)) {
+		KE_LOG("没网，录音发不出去\r\n");
+		ke_led_flash_red();
+		ke_audio_beep(KE_BEEP_ERR);
+		return;
+	}
+
+	if (ke_api_upload(s_rec_wav, wav_len, NULL) == 0) {
+		ke_audio_beep(KE_BEEP_OK);
+	} else {
+		ke_led_flash_red();
+		ke_audio_beep(KE_BEEP_ERR);
+	}
+}
+
+/* ---------------------------------------------------------------- 下载 */
+
+/* 把某条留言下载到 s_dl_buf；返回 0 成功 */
+static int fetch_message(int id)
+{
+	if (s_dl_id == id && s_dl_len > 0) {
+		return 0;
+	}
+	s_dl_id = 0;
+	s_dl_len = 0;
+
+	int n = ke_api_download(id, s_dl_buf, KE_MAX_MSG_BYTES, abort_on_key1);
+	if (n == KE_HTTP_ABORTED) {
+		KE_LOG("下载被按键打断\r\n");
+		return KE_HTTP_ABORTED;
+	}
+	if (n == KE_API_NOT_FOUND) {
+		KE_LOG("#%d 在服务端已被删除，从待播队列移除\r\n", id);
+		return KE_API_NOT_FOUND;
+	}
+	if (n <= 0) {
+		return -1;
+	}
+	s_dl_id = id;
+	s_dl_len = n;
+	KE_LOG("已下载 #%d：%d 字节\r\n", id, n);
+	return 0;
+}
+
+/* ---------------------------------------------------------------- 播放 */
+
+/* 选下一条要播的：队列里最老的没听过的；队列空就重听最近一条 */
+static int pick_next_id(void)
+{
+	if (s_queue_n > 0) {
+		return s_queue[0].id;
+	}
+	return s_last_played_id;
+}
+
+/* 播一条并处理回执；返回 true 表示可以继续播下一条（KEY2 切歌） */
+static bool play_one(int id)
+{
+	s_play_cut_by_key2 = false;
+
+	int fr = fetch_message(id);
+	if (fr == KE_API_NOT_FOUND) {
+		queue_remove(id);
+		s_dl_id = 0;
+		s_dl_len = 0;
+		return s_queue_n > 0;      /* 还有别的就接着播 */
+	}
+	if (fr != 0) {
+		ke_audio_beep(KE_BEEP_ERR);
+		return false;
+	}
+
+	ke_led_set_state(KE_LED_PLAY);
+	s_play_ignore_key2 = ke_key_raw_down(KE_KEY_2);
+	int rc = ke_audio_play_wav(s_dl_buf, s_dl_len, abort_on_any_key);
+
+	s_play_ignore_key2 = false;
+	if (rc == 1 && ke_key_raw_down(KE_KEY_1)) {
+		/* 孩子要说话：这条不算听过，留着下次再播 */
+		KE_LOG("#%d 被 KEY1 打断，保留待播\r\n", id);
+		return false;
+	}
+
+	if (rc == 0 || s_play_cut_by_key2) {
+		/* 播完或主动切歌都算听过 */
+		ke_api_ack(id);
+		queue_remove(id);
+		s_last_played_id = id;
+		s_dl_id = 0;
+		s_dl_len = 0;
+	}
+
+	if (rc == 1 && s_play_cut_by_key2) {
+		return s_queue_n > 0;    /* 还有下一条就接着播 */
+	}
+	return false;
+}
+
+/* KEY2 长按：无条件重播服务端最新一条（不管之前听过没有） */
+static void on_key2_long_pressed(void)
+{
+	int id = s_newest_id > 0 ? s_newest_id : s_last_played_id;
+	KE_LOG("KEY2 长按：重播最新一条 #%d\r\n", id);
+	if (id <= 0) {
+		ke_audio_beep(KE_BEEP_NONE);
+		ke_led_flash_green();
+		return;
+	}
+	if (!ke_net_wifi_online() && !ke_net_wifi_connect(15000)) {
+		ke_audio_beep(KE_BEEP_ERR);
+		return;
+	}
+	s_dl_id = 0;                    /* 可能在队列里已被清掉，强制重新下载 */
+	s_dl_len = 0;
+	(void)play_one(id);             /* 只播这一条，不顺着队列往下播 */
+}
+
+static void on_key2_pressed(void)
+{
+	int id = pick_next_id();
+	if (id <= 0) {
+		KE_LOG("没有可播的留言\r\n");
+		ke_audio_beep(KE_BEEP_NONE);
+		ke_led_flash_green();
+		return;
+	}
+	KE_LOG("KEY2：播放 #%d（队列 %d 条）\r\n", id, s_queue_n);
+
+	if (!ke_net_wifi_online() && !ke_net_wifi_connect(15000)) {
+		ke_audio_beep(KE_BEEP_ERR);
+		return;
+	}
+
+	while (id > 0 && play_one(id)) {
+		id = pick_next_id();
+	}
+}
+
+/* ---------------------------------------------------------------- 收件箱 */
+
+/* 长轮询一次；返回 0 正常，<0 出错，KE_HTTP_ABORTED 被按键打断 */
+static int poll_inbox(void)
+{
+	ke_msg_t fresh[KE_MAX_QUEUE];
+	int rc = ke_api_inbox(s_cursor, KE_WAIT_SECONDS, fresh, KE_MAX_QUEUE, &s_cursor,
+	                      abort_on_any_key);
+	if (rc == KE_HTTP_ABORTED) {
+		return rc;
+	}
+	if (rc < 0) {
+		return rc;
+	}
+
+	int added = 0;
+	for (int i = 0; i < rc; i++) {
+		/* 本地已经播过的不再入队（服务端也标了 played，这里只是保险） */
+		if (fresh[i].id == s_last_played_id) {
+			continue;
+		}
+		if (fresh[i].id > s_newest_id) {
+			s_newest_id = fresh[i].id;
+		}
+		if (queue_add(fresh[i].id, fresh[i].duration_ms, fresh[i].size)) {
+			added++;
+		}
+		s_cursor = fresh[i].id > s_cursor ? fresh[i].id : s_cursor;
+	}
+	if (added > 0) {
+		KE_LOG("收到 %d 条新留言（队列 %d）\r\n", added, s_queue_n);
+		ke_audio_beep(KE_BEEP_NEW);
+	} else {
+		static int quiet = 0;
+		if (++quiet % 3 == 0) {      /* 约每分钟一行，证明它还活着 */
+			KE_LOG("长轮询正常：无新留言（队列 %d）\r\n", s_queue_n);
+		}
+	}
+	return rc;
+}
+
+/* ---------------------------------------------------------------- 主循环 */
+
+/* 消抖边沿，或"阻塞期间按下过（现在已松开）"都算一次有效按键 */
+static bool key_fired(ke_key_id_t id)
+{
+	if (ke_keys_take_press(id)) {
+		s_tap_pending[id] = false;
+		return true;
+	}
+	/* 阻塞期间按下、现在还按着：不要清锁存，等松开或消抖边沿 */
+	if (s_tap_pending[id] && !ke_key_raw_down(id)) {
+		s_tap_pending[id] = false;
+		KE_LOG("KEY%d：阻塞期间被按下又松开，补触发一次\r\n", id == KE_KEY_1 ? 1 : 2);
+		return true;
+	}
+	return false;
+}
+
+static int s_prefetch_fail;
+
+static void refresh_idle_led(void)
+{
+	if (s_queue_n > 0) {
+		ke_led_set_state(KE_LED_NEW);
+	} else {
+		ke_led_set_state(KE_LED_OFF);
+	}
+}
+
+static void app_task(void *arg)
+{
+	/* PSRAM 是唯一放得下这些缓冲的地方（内部 SRAM 只有 640 KB）。
+	 * 分配失败就别往下走——之前没检查，KEY1 一按就往 NULL 写，直接把 AP 打崩，
+	 * 表现为"CP 心跳超时 + Assert at mb_ipc_task"，很难查。 */
+	for (int attempt = 1; attempt <= 5; attempt++) {
+		s_rec_pcm = psram_malloc(KE_REC_MAX_SAMPLES * sizeof(int16_t));
+		s_rec_wav = psram_malloc(KE_WAV_MAX_BYTES);
+		s_dl_buf = psram_malloc(KE_MAX_MSG_BYTES);
+		if (s_rec_pcm && s_rec_wav && s_dl_buf) {
 			break;
 		}
+		KE_LOG("PSRAM 分配失败（第 %d 次）：rec=%p wav=%p dl=%p\r\n",
+		       attempt, s_rec_pcm, s_rec_wav, s_dl_buf);
+		if (s_rec_pcm) { psram_free(s_rec_pcm); s_rec_pcm = NULL; }
+		if (s_rec_wav) { psram_free(s_rec_wav); s_rec_wav = NULL; }
+		if (s_dl_buf) { psram_free(s_dl_buf); s_dl_buf = NULL; }
+		rtos_delay_milliseconds(2000);
 	}
-	if (bk == 0xFFFFFFFF) {
-		BK_LOGI(TAG, "!! 标定失败\r\n");
-		led_set(70, 0, 0);
-		for (;;) rtos_delay_milliseconds(5000);
+	KE_LOG("PSRAM: rec=%p wav=%p dl=%p （%d + %d + %d KB）\r\n",
+	       s_rec_pcm, s_rec_wav, s_dl_buf,
+	       (int)(KE_REC_MAX_SAMPLES * 2 / 1024), KE_WAV_MAX_BYTES / 1024,
+	       KE_MAX_MSG_BYTES / 1024);
+	if (!s_rec_pcm || !s_rec_wav || !s_dl_buf) {
+		/* 红灯常亮的双闪表示"起不来"，同时每 5 秒重复打印原因 */
+		while (1) {
+			ke_led_set_state(KE_LED_ERROR);
+			KE_LOG("PSRAM 分配失败，无法录音/播放。检查 partitions/bk7258/ram_regions.csv "
+			       "里的 AP_PSRAM_HEAP 是否够 4 MB 以上\r\n");
+			rtos_delay_milliseconds(5000);
+		}
 	}
-	s_k = bk;
-	s_win_cycles = bkhz * 10;          /* 10ms -> cycles */
-	BK_LOGI(TAG, "CLK≈%u kHz，每窗口 %u 周期（≈10ms）\r\n", bkhz, s_win_cycles);
 
-	for (int sec = 0; ; sec++) {
-		char line[200];
-		int pos = 0;
-		int sec_max = 0;
-		uint32_t sumsq = 0;
-		int nwin = 0, nbig = 0;
+	ke_led_set_state(KE_LED_WIFI);
+	ke_net_wifi_connect(20000);
+	refresh_idle_led();
 
-		/* 1 秒 = 100 个 10ms 窗口，每行打 20 个，共 5 行 */
-		for (int row = 0; row < 5; row++) {
-			pos = 0;
-			line[pos++] = '@';
-			pos += put_uint(line + pos, sec, 3);
-			line[pos++] = '.';
-			pos += put_uint(line + pos, row * 20, 2);
-			line[pos++] = ' ';
-			line[pos++] = ' ';
-			for (int c = 0; c < 20; c++) {
-				int dh, dl;
-				window(&dh, &dl);
-				int m = dh > dl ? dh : dl;
-				if (m > sec_max) sec_max = m;
-				sumsq += (uint32_t)m * m;
-				nwin++;
-				if (m > 150) nbig++;
-				pos += put_uint(line + pos, m, 4);
+	int net_fail = 0;
+	for (int i = 0; i < 3; i++) {
+		ke_keys_log_raw("boot");
+		rtos_delay_milliseconds(500);
+	}
+	s_newest_id = ke_api_latest_id();
+	KE_LOG("就绪：按住 KEY1 说话，拍 KEY2 听，长按 KEY2 重播最新一条（最新 #%d）\r\n",
+	       s_newest_id);
+
+	uint32_t boot_ms = rtos_get_time();
+	int raw_div = 0;
+
+	while (1) {
+		ke_keys_poll();
+
+		/* 开机 20 秒内每 2 秒打一次引脚原始电平，方便核对接线/极性 */
+		if (rtos_get_time() - boot_ms < 20000 && ++raw_div % 100 == 0) {
+			ke_keys_log_raw("alive");
+		}
+
+		if (!ke_key_raw_down(KE_KEY_1)) {
+			s_key1_armed = true;      /* 见过松开，之后按下才算数 */
+		}
+		if (!ke_key_raw_down(KE_KEY_2)) {
+			s_key2_armed = true;
+		}
+
+		if (key_fired(KE_KEY_1)) {
+			if (!s_key1_armed) {
+				KE_LOG("KEY1 一直读到低电平，先忽略（检查接线/极性）；"
+				       "看到一次松开后就正常了\r\n");
+				refresh_idle_led();
+				continue;
 			}
-			line[pos] = 0;
-			BK_LOGI(TAG, "%s\r\n", line);
+			on_key1_pressed();
+			refresh_idle_led();
+			continue;
 		}
-		/* 静音基线：单窗口噪声 σ≈39；RMS(静)≈39，超 150 的窗口数≈0
-		 * 有声音：RMS 明显升高，超阈窗口数大幅增加 */
-		uint32_t rms = 0;
-		if (nwin) {
-			uint32_t v = sumsq / nwin;
-			for (uint32_t r = 1; r < 400; r++)
-				if (r * r >= v) { rms = r; break; }
+		if (!s_k2_waiting && key_fired(KE_KEY_2)) {
+			if (!s_key2_armed) {
+				KE_LOG("KEY2 上电时读到低电平，先忽略（等一次松开）\r\n");
+				refresh_idle_led();
+				continue;
+			}
+			s_k2_waiting = true;
+			s_k2_press_ms = rtos_get_time();
+			continue;
 		}
-		BK_LOGI(TAG, "        RMS=%-4u 超150窗口=%d/%-3d 峰值=%d  %s\r\n",
-		        rms, nbig, nwin, sec_max,
-		        nbig >= 3 ? "<<< 有声音 ✅" : "静音(噪声基线 RMS≈39)");
+		if (s_k2_waiting) {
+			/* 不在这里做网络操作：短按/长按判定最多 800 ms，等完再干活 */
+			if (ke_key_raw_down(KE_KEY_2)) {
+				if (rtos_get_time() - s_k2_press_ms >= KE_KEY2_LONG_MS) {
+					s_k2_waiting = false;
+					on_key2_long_pressed();
+					refresh_idle_led();
+					continue;
+				}
+			} else {
+				s_k2_waiting = false;
+				on_key2_pressed();
+				refresh_idle_led();
+				continue;
+			}
+			rtos_delay_milliseconds(10);
+			continue;
+		}
 
-		if (nbig >= 3)      led_set(0, 70, 0);
-		else if (nbig >= 1) led_set(40, 30, 0);
-		else                led_set(70, 0, 0);
+		if (!ke_net_wifi_online()) {
+			ke_led_set_state(KE_LED_WIFI);
+			ke_net_wifi_connect(20000);
+			refresh_idle_led();
+		}
+
+		/* 空闲时预取队列头，拍 KEY2 就能立刻出声。
+		 * 注意：失败必须能自愈——曾经因为服务端已删除的消息一直 404，
+		 * 这里每 1 秒重试一次，既不出声也永远轮询不到新消息（表现为"按键没反应"）。 */
+		if (s_queue_n > 0 && s_dl_id != s_queue[0].id) {
+			int head = s_queue[0].id;
+			int fr = fetch_message(head);
+			if (fr == 0) {
+				s_prefetch_fail = 0;
+			} else if (fr == KE_API_NOT_FOUND || ++s_prefetch_fail >= 5) {
+				KE_LOG("放弃 #%d（%s），从队列移除\r\n", head,
+				       fr == KE_API_NOT_FOUND ? "服务端已删除" : "连续下载失败");
+				queue_remove(head);
+				s_prefetch_fail = 0;
+			} else {
+				rtos_delay_milliseconds(1000);
+			}
+			refresh_idle_led();
+			continue;
+		}
+
+		refresh_idle_led();
+
+		int rc = poll_inbox();
+		if (rc == KE_HTTP_ABORTED) {
+			continue;               /* 按键打断了长轮询，回到循环顶部处理 */
+		}
+		if (rc < 0) {
+			net_fail++;
+			KE_LOG("长轮询失败 %d 次\r\n", net_fail);
+			if (net_fail >= 2) {
+				ke_led_flash_red();     /* 连续失败才闪一下，别和绿呼吸交替闪 */
+			}
+			rtos_delay_milliseconds(1500);
+			if (!ke_net_wifi_online()) {
+				ke_net_wifi_restart();
+				ke_net_wifi_connect(20000);
+			}
+			continue;
+		}
+		net_fail = 0;
 	}
 }
+
+/* ---------------------------------------------------------------- 入口 */
 
 int main(void)
 {
+	BK_LOGI(TAG, "KinEcho 启动\r\n");
 	bk_init();
-	BK_LOGI(TAG, "mic envelope started\r\n");
+
+	ke_led_init();
+	ke_keys_init();
+	ke_audio_init();
+
 	beken_thread_t th = NULL;
-	rtos_create_thread(&th, BEKEN_DEFAULT_WORKER_PRIORITY, "micenv",
-	                   (beken_thread_function_t)env_task, 4096, 0);
+	rtos_create_thread(&th, BEKEN_DEFAULT_WORKER_PRIORITY, "ke_led",
+	                   (beken_thread_function_t)ke_led_task, 2048, NULL);
+	rtos_create_thread(&th, BEKEN_DEFAULT_WORKER_PRIORITY, "ke_app",
+	                   (beken_thread_function_t)app_task, 6144, NULL);
 	return 0;
 }
