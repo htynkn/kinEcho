@@ -74,8 +74,14 @@ EXPECT = {
     "usb_cavity": (-0.688, 15.800, 1.816, -0.688, 24.200, 4.476),
     "sw1_body_bbox": (31.141, 34.651, -1.914, 44.042, 40.251, 7.736),
     "sw1_lever_bbox": (37.490, 39.850, 3.810, 40.990, 44.850, 6.310),
-    "led_bbox": (87.700, 19.120, 1.640, 92.900, 24.320, 2.840),
-    "led_lens_top": 3.140,
+    "led_bbox": (33.949, 27.649, 1.586, 38.949, 32.549, 3.206),
+    "led_lens_top": 3.206,
+    # 板上的两颗“5×5”容易认错，以 STEP 的产品树为准：
+    #   LED2 = SK6812RGBW（状态灯）= 5.0 × 4.9 × 1.62 @(36.45, 30.10)，
+    #          在**两个大键中间**靠 +Y 边 —— 外壳顶盖要在这里开导光孔；
+    #   SW2  = 轻触按键（5.2 × 5.2 × 1.2）@(90.30, 21.72)，在**两颗麦中间**，
+    #          外壳**不开孔**（拆壳才能按）。
+    "btn_bbox": (87.697, 19.117, 1.636, 92.897, 24.318, 2.836),
     # 充电指示灯 LED1（红色 1206，靠 USB-C 那一侧）。板上有两颗灯：
     #   LED2 = SK6812RGBW（5.2×5.2，整机状态灯，顶面导光孔）
     #   LED1 = LED1206-R-RD_RED（3.0×1.51×0.6，随 TP4054 充电亮）
@@ -127,6 +133,7 @@ class PcbModel:
     usb: dict               # {bbox, cavity}
     mics: list              # [ {bbox, port, top} ]
     led: dict               # {bbox, center, lens_top}  SK6812RGBW 状态灯
+    btn: dict               # {bbox, center, top}       轻触按键 SW2（不开孔）
     chgled: dict            # {bbox, center, top}       红色 1206 充电灯
     module: dict            # {bbox, antenna_y}
     connectors: list        # [bbox]  板下 2P 接线座
@@ -215,10 +222,13 @@ class PcbModel:
                 bad.append(f"麦克风顶面 {m['top']:.3f} ≠ {e['mic_top']}")
 
         if not _bbox_close(self.led["bbox"], e["led_bbox"]):
-            bad.append(f"WS2812 {tuple(round(v, 2) for v in self.led['bbox'])} "
+            bad.append(f"SK6812 状态灯 {tuple(round(v, 2) for v in self.led['bbox'])} "
                        f"≠ 期望 {e['led_bbox']}")
         if not _close(self.led["lens_top"], e["led_lens_top"], 0.05):
             bad.append(f"灯珠顶面 {self.led['lens_top']:.3f} ≠ {e['led_lens_top']}")
+        if not _bbox_close(self.btn["bbox"], e["btn_bbox"]):
+            bad.append(f"轻触按键 {tuple(round(v, 2) for v in self.btn['bbox'])} "
+                       f"≠ 期望 {e['btn_bbox']}")
 
         if not _bbox_close(self.chgled["bbox"], e["chgled_bbox"]):
             bad.append(f"充电灯 {tuple(round(v, 2) for v in self.chgled['bbox'])} "
@@ -287,6 +297,7 @@ class PcbModel:
             "usb": self.usb,
             "mics": self.mics,
             "led": self.led,
+            "btn": self.btn,
             "chgled": self.chgled,
             "module": self.module,
             "connectors": self.connectors,
@@ -454,17 +465,20 @@ def load(path: Path | None = None, verbose: bool = True) -> PcbModel:
                          "port": port, "top": round(bb[5], 3)})
     mics.sort(key=lambda m: m["port"][1])
 
-    # ---- 8. WS2812：封装体 5.2×5.2×1.2 + 灯珠 2×2×0.5 --------------------
-    # 注意别把 (36.45,30.10) 那颗 5.0 × 4.9 × 1.62 的板载咪/振荡器当成 LED：
-    # WS2812B 的封装是正方形 5.2 × 5.2 × 1.2。
+    # ---- 8. 状态灯 LED2 = SK6812RGBW：5.0 × 4.9 × 1.62 -------------------
+    # 位置已用 STEP 的产品树核实（LED2 的实例原点 = 36.449, 30.099）：
+    # 它在**两个大键中间**、靠 +Y 边 —— 顶盖导光孔开在这里。
+    # 注意别认成 (90.30,21.72) 那颗 5.2 × 5.2 × 1.2：那是两颗麦中间的轻触
+    # 按键 SW2，外壳不需要开孔（见 §8b）。
     led_bb = None
     for s in solids:
         sx, sy, sz = _size(s)
-        if 5.0 < sx < 5.4 and 5.0 < sy < 5.4 and abs(sx - sy) < 0.1 \
-                and 1.1 < sz < 1.3:
+        if 4.8 < sx < 5.2 and 4.7 < sy < 5.1 and 1.5 < sz < 1.75:
+            if led_bb is not None:
+                raise RuntimeError("找到两颗疑似 SK6812（5.0 × 4.9 × 1.62）")
             led_bb = _bb(s)
     if led_bb is None:
-        raise RuntimeError("找不到 WS2812 封装体（5.2 × 5.2 × 1.2）")
+        raise RuntimeError("找不到 SK6812RGBW 封装体（5.0 × 4.9 × 1.62）")
     lens_top = led_bb[5]
     for s in solids:
         bb = _bb(s)
@@ -477,6 +491,21 @@ def load(path: Path | None = None, verbose: bool = True) -> PcbModel:
         "center": (round((led_bb[0] + led_bb[3]) / 2, 3),
                    round((led_bb[1] + led_bb[4]) / 2, 3)),
         "lens_top": round(lens_top, 3),
+    }
+
+    # ---- 8a. 轻触按键 SW2（两颗麦中间，5.2 × 5.2 × 1.2）：只记录，不开孔 --
+    btn_bb = None
+    for s in solids:
+        sx, sy, sz = _size(s)
+        if 5.1 < sx < 5.3 and 5.1 < sy < 5.3 and 1.1 < sz < 1.3:
+            btn_bb = _bb(s)
+    if btn_bb is None:
+        raise RuntimeError("找不到轻触按键 SW2（5.2 × 5.2 × 1.2）")
+    btn = {
+        "bbox": tuple(round(v, 3) for v in btn_bb),
+        "center": (round((btn_bb[0] + btn_bb[3]) / 2, 3),
+                   round((btn_bb[1] + btn_bb[4]) / 2, 3)),
+        "top": round(btn_bb[5], 3),
     }
 
     # ---- 8b. 充电指示 LED1：红色 1206（3.0 × 1.51 × 0.6，贴板顶面） ------
@@ -554,11 +583,13 @@ def load(path: Path | None = None, verbose: bool = True) -> PcbModel:
         usb=usb,
         mics=mics,
         led=led,
+        btn=btn,
         chgled=chgled,
         module=module,
         connectors=conns,
         parts={"usb": usb["bbox"], "sw1_body": switch["body"],
                "sw1_lever": switch["lever"], "led": led["bbox"],
+               "btn": btn["bbox"],
                "chgled": chgled["bbox"],
                "module": module["bbox"]},
         tall_parts=tall,
