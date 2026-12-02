@@ -6,13 +6,16 @@
 #include <os/str.h>
 
 #include "kinecho_config.h"
+#include "ke_config.h"
 #include "ke_net.h"
 #include "ke_api.h"
 
 #define TAG "KE-API"
 
-#define KE_INBOX_BUF   2048
-#define KE_RESP_BUF    512
+/* 16 条消息 × 约 340 字节 JSON，留一倍余量；请求里另外用 limit 压住上限 */
+#define KE_INBOX_BUF   4096
+#define KE_RESP_BUF    320
+#define KE_INBOX_LIMIT 8
 
 /* ---------------------------------------------------------------- JSON */
 
@@ -46,12 +49,67 @@ static int json_int(const char *obj, const char *key, int def)
 	return v;
 }
 
+/* 取字符串值（带引号的那种），成功返回 true */
+static bool json_str(const char *obj, const char *key, char *out, int cap)
+{
+	const char *p = json_value(obj, key);
+	if (!p || *p != '"') {
+		return false;
+	}
+	p++;
+	int n = 0;
+	while (*p && *p != '"' && n < cap - 1) {
+		out[n++] = *p++;
+	}
+	out[n] = '\0';
+	return n > 0;
+}
+
+static const char *device_id(void)
+{
+	return ke_config()->device;
+}
+
+/* ---------------------------------------------------------------- 配对 */
+
+int ke_api_claim(const char *code, char *out_token, int cap)
+{
+	char body[192];
+	int n = os_snprintf(body, sizeof(body),
+	                    "{\"code\":\"%s\",\"device\":\"%s\",\"info\":\"kinecho-fw\"}",
+	                    code, device_id());
+	if (n <= 0 || n >= (int)sizeof(body)) {
+		KE_LOG("配对码/设备名太长\r\n");
+		return -1;
+	}
+
+	uint8_t resp[KE_RESP_BUF];
+	int rn = ke_http_post("/api/v1/devices/claim", "application/json",
+	                      (const uint8_t *)body, n, resp, sizeof(resp) - 1, 15000);
+	if (rn < 0) {
+		KE_LOG("配对请求失败：%d（HTTP %d）\r\n", rn, ke_http_last_status());
+		return rn;
+	}
+	resp[rn] = '\0';
+
+	if (ke_http_last_status() != 201) {
+		KE_LOG("配对被拒：HTTP %d %s\r\n", ke_http_last_status(), (char *)resp);
+		return -1;
+	}
+	if (!json_str((const char *)resp, "token", out_token, cap)) {
+		KE_LOG("配对响应里没有 token：%s\r\n", (char *)resp);
+		return -1;
+	}
+	KE_LOG("配对成功，已拿到设备令牌\r\n");
+	return 0;
+}
+
 /* ---------------------------------------------------------------- 上传 */
 
 int ke_api_upload(const uint8_t *wav, int len, int *out_id)
 {
-	char path[128];
-	os_snprintf(path, sizeof(path), "/api/v1/messages?direction=up&device=%s", KE_DEVICE_ID);
+	char path[96];
+	os_snprintf(path, sizeof(path), "/api/v1/device/%s/messages", device_id());
 
 	uint8_t resp[KE_RESP_BUF];
 	int n = ke_http_post(path, "audio/wav", wav, len, resp, sizeof(resp) - 1, 20000);
@@ -60,7 +118,7 @@ int ke_api_upload(const uint8_t *wav, int len, int *out_id)
 		return n;
 	}
 	resp[n] = '\0';
-	if (ke_http_last_status() != 201 && ke_http_last_status() != 200) {
+	if (ke_http_last_status() != 201) {
 		KE_LOG("上传被拒：HTTP %d %s\r\n", ke_http_last_status(), (char *)resp);
 		return -1;
 	}
@@ -78,15 +136,16 @@ int ke_api_inbox(int after, int wait_s, ke_msg_t *out, int max, int *cursor,
 {
 	static uint8_t buf[KE_INBOX_BUF];
 	char path[160];
-	os_snprintf(path, sizeof(path), "/api/v1/device/%s/inbox?wait=%d&after=%d",
-	            KE_DEVICE_ID, wait_s, after);
+	os_snprintf(path, sizeof(path),
+	            "/api/v1/device/%s/inbox?wait=%d&after=%d&limit=%d",
+	            device_id(), wait_s, after, KE_INBOX_LIMIT);
 
 	int n = ke_http_get(path, buf, sizeof(buf) - 1, abort_cb, (uint32_t)wait_s * 1000 + 8000);
 	if (n == KE_HTTP_ABORTED) {
 		return KE_HTTP_ABORTED;
 	}
 	if (n < 0) {
-		KE_LOG("inbox 读取失败：%d\r\n", n);
+		KE_LOG("inbox 读取失败：%d（HTTP %d）\r\n", n, ke_http_last_status());
 		return n;
 	}
 	if (ke_http_last_status() != 200) {
@@ -139,8 +198,8 @@ int ke_api_inbox(int after, int wait_s, ke_msg_t *out, int max, int *cursor,
 
 int ke_api_download(int id, uint8_t *buf, int cap, int (*abort_cb)(void))
 {
-	char path[96];
-	os_snprintf(path, sizeof(path), "/api/v1/messages/%d/audio", id);
+	char path[128];
+	os_snprintf(path, sizeof(path), "/api/v1/device/%s/messages/%d/audio", device_id(), id);
 
 	int n = ke_http_get(path, buf, cap, abort_cb, 30000);
 	if (n == KE_HTTP_ABORTED) {
@@ -164,9 +223,11 @@ int ke_api_download(int id, uint8_t *buf, int cap, int (*abort_cb)(void))
 
 int ke_api_latest_id(void)
 {
-	uint8_t buf[512];
-	int n = ke_http_get("/api/v1/messages?limit=1&device=" KE_DEVICE_ID,
-	                    buf, sizeof(buf) - 1, NULL, 8000);
+	char path[96];
+	os_snprintf(path, sizeof(path), "/api/v1/device/%s/latest", device_id());
+
+	uint8_t buf[KE_RESP_BUF];
+	int n = ke_http_get(path, buf, sizeof(buf) - 1, NULL, 8000);
 	if (n <= 0 || ke_http_last_status() != 200) {
 		return 0;
 	}
@@ -178,8 +239,8 @@ int ke_api_latest_id(void)
 
 int ke_api_ack(int id)
 {
-	char path[96];
-	os_snprintf(path, sizeof(path), "/api/v1/messages/%d/played", id);
+	char path[128];
+	os_snprintf(path, sizeof(path), "/api/v1/device/%s/messages/%d/played", device_id(), id);
 
 	uint8_t resp[KE_RESP_BUF];
 	int n = ke_http_post(path, "application/json", (const uint8_t *)"{}", 2,

@@ -1,26 +1,55 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * KinEcho 固件配置：所有需要"改一下适配自己家"的东西都在这一个文件里。
+ * KinEcho 固件**构建配置**。这里只放"公开且和家庭隐私无关"的东西：
+ * 引脚、音频参数、超时、日志。
  *
- * 改完必须重新编译烧录（没有配网流程，Wi-Fi 和服务端地址都是编进固件的）。
+ * 服务端地址 / Wi-Fi / 设备令牌属于私密信息，**不能进 git**，分两条路给：
+ *
+ *   1) 运行期（推荐）：烧完板用串口配，存在 easyflash 里，不落代码也不落 git
+ *         kinecho host kinecho.example.com 443
+ *         kinecho wifi 你家Wi-Fi名 你家Wi-Fi口令
+ *         kinecho claim ABCD-EFGH        # 家长网页上拿的一次性配对码
+ *         kinecho show
+ *
+ *   2) 编译期（首次烧板图省事）：把 ap/ke_local.h.example 复制成 ap/ke_local.h
+ *      再填值。ke_local.h 已在 .gitignore 里；没有这个文件也能正常编译，
+ *      设备会进"待配对"状态（琥珀三闪）并等你用串口配。
  */
 #pragma once
 
-/* ---------------------------------------------------------------- 网络 */
-/* 家里路由器 */
-#define KE_WIFI_SSID          "315home"
-#define KE_WIFI_PASSWORD      "sdxsdxsdxsdx"
+/* ---------------------------------------------------------------- 本地私密配置 */
+#if defined(__has_include)
+#  if __has_include("ke_local.h")
+#    include "ke_local.h"
+#  endif
+#endif
 
-/* 跑 server/ 那台机器的 IP。用 DHCP 的话记得在路由器上给它留固定 IP，
- * 否则换了地址设备就连不上（设备没有屏幕，不方便现场改）。 */
-#define KE_SERVER_HOST        "192.168.31.48"
-#define KE_SERVER_PORT        8000
-/* 设备令牌：服务端已经改成"配对码 claim -> per-device token"（见 docs/protocol.md §3.0）。
- * 这里暂时还是编译期写死（固件侧迁移还没做）；正式做法是配网后写进 easyflash 配置区。
- * 服务端不再接受旧的全局共享口令。 */
-#define KE_TOKEN              "<claim 得到的令牌>"
-/* 设备名，服务端 KINECHO_DEVICE_ID 一致 */
+/* 没有 ke_local.h，或者 ke_local.h 里没写某一项时，用下面的空默认值。
+ * 空值 = "还没配"，设备会提示怎么配，而不是拿一个假地址去连。 */
+#ifndef KE_WIFI_SSID
+#define KE_WIFI_SSID          ""
+#endif
+#ifndef KE_WIFI_PASSWORD
+#define KE_WIFI_PASSWORD      ""
+#endif
+#ifndef KE_SERVER_HOST
+#define KE_SERVER_HOST        ""
+#endif
+#ifndef KE_SERVER_PORT
+#define KE_SERVER_PORT        80
+#endif
+#ifndef KE_SERVER_TLS
+#define KE_SERVER_TLS         0     /* 1 = https；固件还没实现 TLS，置 1 会直接报错放弃请求 */
+#endif
+#ifndef KE_SERVER_FALLBACK_IP
+#define KE_SERVER_FALLBACK_IP ""    /* 域名解析失败时的兜底 IP，可留空 */
+#endif
+#ifndef KE_TOKEN
+#define KE_TOKEN              ""    /* 留空 = 还没配对 */
+#endif
+#ifndef KE_DEVICE_ID
 #define KE_DEVICE_ID          "kinecho"
+#endif
 
 /* ---------------------------------------------------------------- 引脚 */
 /* 见 firmware/README.md 第 3 节的实测引脚表 */

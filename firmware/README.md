@@ -11,20 +11,31 @@
 长轮询收父母留言 → 绿灯呼吸；拍 KEY2 依序播放。协议与灯效语义见
 [`../docs/protocol.md`](../docs/protocol.md)。
 
-### 0.1 要改的只有一个文件
+### 0.1 要改的只有**本机私密配置**（不入 git）
 
-`ap/kinecho_config.h`：
+Wi-Fi 口令、服务端地址、设备令牌都是**私密信息，不写进源码**。两条路，任选：
 
-```c
-#define KE_WIFI_SSID      "315home"
-#define KE_WIFI_PASSWORD  "sdxsdxsdxsdx"
-#define KE_SERVER_HOST    "192.168.31.48"   // 跑 server/ 那台机器
-#define KE_SERVER_PORT    8000
-#define KE_TOKEN          "<claim 得到的令牌>"     // 服务端已改成 per-device token，见 docs/protocol.md §3.0
-#define KE_DEVICE_ID      "kinecho"          // 与服务端 KINECHO_DEVICE_ID 一致
+**A. 运行期配（推荐）** —— 烧完板用串口把配置写进 easyflash，不碰代码：
+
+```bash
+./tools/build.sh flash                 # 没有私密配置也能编译，设备进“待配对”状态
+python3 tools/cmd.py "kinecho wifi MyHomeWiFi 我的Wi-Fi口令"
+python3 tools/cmd.py "kinecho host kinecho.example.com 443"   # 或 192.168.1.10 8000
+python3 tools/cmd.py "kinecho claim ABCD-EFGH" --wait 10      # 配对码在手机网页“添加设备”里拿
+python3 tools/cmd.py "kinecho show"
 ```
 
-改完 `./tools/build.sh flash` 即可（烧录时按 RST，见第 4 节）。
+**B. 编译期兜底** —— 首次烧板不想每次配，就把模板复制成不入库的 `ke_local.h`：
+
+```bash
+cp ap/ke_local.h.example ap/ke_local.h   # 已在 .gitignore 里
+# 填 KE_WIFI_SSID / KE_SERVER_HOST …（只填需要的）；令牌建议留空，用 claim 拿
+```
+
+优先级：easyflash 配置区 > `ke_local.h` > 空默认值。
+两者都没有时设备仍能启动（不是砖），只是拒工作等配（琥珀三闪 + 串口提示）。
+
+非敏感的东西（引脚、⾳频参数、超时）在 `ap/kinecho_config.h`，可以随便改。
 
 ### 0.2 开 Wi-Fi 时踩到的两个 SDK 坑（配置里已经处理）
 
@@ -58,14 +69,19 @@
 
 ```
 KINE KinEcho 启动
+KE-CFG 配置：easyflash 里没有记录，用编译期默认值
+KE-CFG 配置：server=(空):80(http) fallback=- device=kinecho wifi=(空) token=(未配对)
+KE-CLI 注册 kinecho 命令：0（输入 `kinecho` 看用法）
 KE-LED led init: DWT cycle counter ok
 KE-AUD i2s init = 0
 KE-AUD dmic init=0 start=0 cfg=0x0001bb29
-KE-NET 连接 Wi-Fi "315home" …
-KE-NET sta_set_config=0 sta_start=0
-KE-NET 已联网，IP=192.168.31.50 服务端=192.168.31.48:8000
 KE-KEY keys init: KEY1=P3 KEY2=P4
-KINE 就绪：按住 KEY1 说话，拍 KEY2 听
+KINE 还没配对：串口输 `kinecho claim <配对码>`（配对码在网页“添加设备”里拿）
+
+# 串口配好之后重启：
+KE-NET 连接 Wi-Fi "MyHomeWiFi" …
+KE-NET 已联网，IP=192.168.1.50 dns=192.168.1.1 服务端=kinecho.example.com:443
+KINE 就绪：按住 KEY1 说话，拍 KEY2 听，长按 KEY2 重播最新一条（最新 #0）
 ```
 
 ---

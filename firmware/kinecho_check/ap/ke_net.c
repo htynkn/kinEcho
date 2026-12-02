@@ -14,6 +14,7 @@
 #include "lwip/api.h"
 
 #include "kinecho_config.h"
+#include "ke_config.h"
 #include "ke_net.h"
 
 #define TAG "KE-NET"
@@ -48,13 +49,19 @@ bool ke_net_wifi_connect(uint32_t timeout_ms)
 		return true;
 	}
 
-	wifi_sta_config_t cfg = {0};
-	os_strcpy(cfg.ssid, KE_WIFI_SSID);
-	os_strcpy(cfg.password, KE_WIFI_PASSWORD);
+	const ke_cfg_t *cfg = ke_config();
+	if (!cfg->ssid[0]) {
+		KE_LOG("没配 Wi-Fi：串口执行 `kinecho wifi <ssid> <password>`\r\n");
+		return false;
+	}
 
-	KE_LOG("连接 Wi-Fi \"%s\" …\r\n", KE_WIFI_SSID);
+	wifi_sta_config_t sta = {0};
+	os_strcpy(sta.ssid, cfg->ssid);
+	os_strcpy(sta.password, cfg->pass);
+
+	KE_LOG("连接 Wi-Fi \"%s\" …\r\n", cfg->ssid);
 	if (!s_wifi_started) {
-		bk_err_t r1 = bk_wifi_sta_set_config(&cfg);
+		bk_err_t r1 = bk_wifi_sta_set_config(&sta);
 		bk_err_t r2 = bk_wifi_sta_start();
 		KE_LOG("sta_set_config=%d sta_start=%d\r\n", r1, r2);
 		s_wifi_started = true;
@@ -74,8 +81,8 @@ bool ke_net_wifi_connect(uint32_t timeout_ms)
 				}
 				rtos_delay_milliseconds(100);
 			}
-			KE_LOG("已联网，IP=%s 服务端=%s:%d\r\n",
-			       ip4.ip[0] ? ip4.ip : "?", KE_SERVER_HOST, KE_SERVER_PORT);
+			KE_LOG("已联网，IP=%s dns=%s 服务端=%s:%u\r\n",
+			       ip4.ip, ip4.dns, cfg->host, (unsigned)cfg->port);
 			return true;
 		}
 		rtos_delay_milliseconds(200);
@@ -100,34 +107,48 @@ void ke_net_wifi_restart(void)
 
 /* ---------------------------------------------------------------- 解析地址 */
 
-static int resolve(const char *host, struct sockaddr_in *addr)
+/*
+ * 先当作 IP 字面量试，再走 DNS；DNS 失败还有配置里的兜底 IP。
+ * 兜底 IP 是专门给“家里路由器 DNS 抽风 → 设备变砖（无屏，改不了）”准备的。
+ */
+static int resolve(struct sockaddr_in *addr)
 {
+	const ke_cfg_t *cfg = ke_config();
+
 	os_memset(addr, 0, sizeof(*addr));
 	addr->sin_family = AF_INET;
-	addr->sin_port = htons(KE_SERVER_PORT);
+	addr->sin_port = htons(cfg->port);
 
 	ip_addr_t ip;
-	if (ipaddr_aton(host, &ip)) {
+	if (ipaddr_aton(cfg->host, &ip)) {
 		addr->sin_addr.s_addr = ip_addr_get_ip4_u32(&ip);
 		return 0;
 	}
-	if (netconn_gethostbyname(host, &ip) != ERR_OK) {
-		KE_LOG("域名解析失败：%s\r\n", host);
-		return -1;
+
+	if (netconn_gethostbyname(cfg->host, &ip) == ERR_OK) {
+		addr->sin_addr.s_addr = ip_addr_get_ip4_u32(&ip);
+		return 0;
 	}
-	addr->sin_addr.s_addr = ip_addr_get_ip4_u32(&ip);
-	return 0;
+
+	KE_LOG("域名解析失败：%s\r\n", cfg->host);
+	if (cfg->fallback_ip[0] && ipaddr_aton(cfg->fallback_ip, &ip)) {
+		KE_LOG("回落到兜底 IP %s\r\n", cfg->fallback_ip);
+		addr->sin_addr.s_addr = ip_addr_get_ip4_u32(&ip);
+		return 0;
+	}
+	return -1;
 }
 
 /* ---------------------------------------------------------------- 收发 */
 
 static int open_socket(uint32_t timeout_ms)
 {
+	const ke_cfg_t *cfg = ke_config();
 	struct sockaddr_in addr;
-	if (resolve(KE_SERVER_HOST, &addr) != 0) {
+
+	if (resolve(&addr) != 0) {
 		return -1;
 	}
-	addr.sin_port = htons(KE_SERVER_PORT);
 
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	if (s < 0) {
@@ -144,7 +165,7 @@ static int open_socket(uint32_t timeout_ms)
 	while (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		if (ms_now() - start > KE_CONNECT_TIMEOUT) {
 			close(s);
-			KE_LOG("连不上 %s:%d\r\n", KE_SERVER_HOST, KE_SERVER_PORT);
+			KE_LOG("连不上 %s:%u\r\n", cfg->host, (unsigned)cfg->port);
 			return -1;
 		}
 		rtos_delay_milliseconds(100);
@@ -297,17 +318,19 @@ static int do_request(int s, const char *method, const char *path,
                       const char *content_type,
                       const uint8_t *body, int body_len)
 {
-	char hdr[640];
+	const ke_cfg_t *cfg = ke_config();
+	char hdr[720];
 	int n = os_snprintf(hdr, sizeof(hdr),
 	                    "%s %s HTTP/1.1\r\n"
-	                    "Host: %s:%d\r\n"
-	                    "Authorization: Bearer %s\r\n"
-	                    "User-Agent: kinecho/1\r\n"
+	                    "Host: %s:%u\r\n"
+	                    "X-KinEcho-Token: %s\r\n"
+	                    "User-Agent: kinecho/2\r\n"
 	                    "Accept: */*\r\n"
 	                    "Content-Type: %s\r\n"
 	                    "Content-Length: %d\r\n"
 	                    "Connection: close\r\n\r\n",
-	                    method, path, KE_SERVER_HOST, KE_SERVER_PORT, KE_TOKEN,
+	                    method, path, cfg->host, (unsigned)cfg->port,
+	                    cfg->token,
 	                    content_type ? content_type : "application/octet-stream",
 	                    body_len);
 	if (n <= 0 || n >= (int)sizeof(hdr)) {
@@ -328,6 +351,14 @@ static int request(const char *method, const char *path, const char *content_typ
                    uint8_t *resp, int resp_cap, int (*abort_cb)(void), uint32_t timeout_ms)
 {
 	s_last_status = 0;
+
+	/* TLS 还没实现：配成 https 时直接失败并说清楚，比“连不上”好查得多。
+	 * 实现计划见 docs/protocol.md（mbedtls 客户端 + pin 自己的根证书）。 */
+	if (ke_config()->tls) {
+		KE_LOG("配置是 https，但固件还没实现 TLS（docs/protocol.md §9）\r\n");
+		return -1;
+	}
+
 	int s = open_socket(timeout_ms);
 	if (s < 0) {
 		return -1;

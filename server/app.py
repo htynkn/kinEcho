@@ -398,15 +398,19 @@ async def device_inbox(
     dev: Device,
     after: int = Query(0, ge=0),
     wait: int = Query(0, ge=0, le=MAX_POLL_SECONDS),
+    limit: int = Query(16, ge=1, le=32),
 ) -> dict:
-    """长轮询：没有新留言就挂起到 ``wait`` 秒（默认 0 = 立即返回）。"""
+    """长轮询：没有新留言就挂起到 ``wait`` 秒（默认 0 = 立即返回）。
+
+    ``limit`` 让设备压住单次响应大小（固件那边解析缓冲区有限）。
+    """
     deadline = time.monotonic() + wait
     await run_in_threadpool(store.touch_device, dev, True)
 
     slot = _poll_slot(dev) if wait > 0 else nullcontext()
     with slot:
         while True:
-            rows = await run_in_threadpool(store.inbox, dev, after)
+            rows = await run_in_threadpool(store.inbox, dev, after, limit)
             remaining = deadline - time.monotonic()
             if rows or remaining <= 0:
                 cursor = max([r["id"] for r in rows], default=after)
@@ -429,6 +433,19 @@ async def device_audio(device: str, msg_id: int, dev: Device) -> FileResponse:
     if not path.exists():
         raise HTTPException(status_code=410, detail="音频文件已被清理")
     return FileResponse(path, media_type=msg["mime"])
+
+
+@app.get("/api/v1/device/{device}/latest")
+async def device_latest(device: str, dev: Device) -> dict:
+    """该设备最新一条**下行**留言的 id（不管播没播过）。
+
+    固件长按 KEY2 “重播最新一条”用它：重启后本地队列是空的，
+    靠这个接口能立刻知道该播哪一条。
+    """
+    msg = await run_in_threadpool(store.latest_message, dev)
+    if not msg:
+        return {"ok": True, "id": 0}
+    return {"ok": True, "id": msg["id"], "message": _device_view(msg, dev)}
 
 
 @app.post("/api/v1/device/{device}/messages/{msg_id}/played")

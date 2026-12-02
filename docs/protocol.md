@@ -143,6 +143,7 @@ X-KinEcho-Token: <设备令牌>
 
 - `wait`：最多挂起秒数（服务端上限 30），没有新消息就返回空数组，设备立刻再发一次。
 - `after`：设备已见过的最大 id，避免重复下发。
+- `limit`：单次最多返回几条（默认 16，上限 32）。固件解析缓冲区只有 4 KB，所以自己传 `limit=8`。
 - 服务端筛选条件：`direction='down' AND played_at IS NULL AND deleted_at IS NULL AND id > after`。
 - **同一设备最多 2 个并发长轮询**，第 3 个直接 `429`：令牌被偷时不能靠开满天长轮询耗尽 worker。
 - 设备每 40 ms 检查一次按键：**按住 KEY1 会主动中断长轮询**，所以"想说话时按一下就录"不会被 20 秒等待卡住。
@@ -155,8 +156,11 @@ X-KinEcho-Token: <设备令牌>
 ```http
 GET  /api/v1/device/kinecho/messages/12/audio  → 200 audio/wav
 POST /api/v1/device/kinecho/messages/12/played → 200 {"ok":true,...}（幂等）
+GET  /api/v1/device/kinecho/latest             → 200 {"ok":true,"id":12}（没有则 id=0）
 POST /api/v1/device/kinecho/heartbeat          → 200 {"ok":true,"status":{...}}
 ```
+
+`/latest` 只算**下行**留言：孩子刚说完一句时，长按 KEY2 重播不应该把自己刚才的录音再放一遍。
 
 家长面（会话 cookie）：
 
@@ -291,14 +295,22 @@ sessions(token_hash, created_at, expires_at)
 
 ```
 firmware/kinecho_check/ap/
-├── kinecho_config.h   ← 唯一需要改的文件：Wi-Fi、服务器 IP、口令、设备名、引脚
+├── kinecho_config.h   ← 构建配置（引脚/音频/超时）\+ 可选引入不入库的 ke_local.h
+├── ke_local.h.example ← 私密配置模板（Wi-Fi/地址/令牌）；复制成 ke_local.h，后者在 .gitignore
+├── ke_config.[ch]     ← 配置区：easyflash 存一份，带 magic/version/crc32，坏了回落默认值
+├── ke_cli.[ch]        ← 串口命令 `kinecho show|host|wifi|device|tls|claim|reset`
 ├── ap_main.c          ← 按键/录音/上传/轮询/播放 的状态机（读这个就懂全流程）
 ├── ke_audio.[ch]      ← DMIC 录音、WAV 编解码、I2S 播放、提示音
-├── ke_net.[ch]        ← Wi-Fi STA + 极简 HTTP 客户端（可中断）
-├── ke_api.[ch]        ← 4 个 KinEcho 接口 + 极小 JSON 取值
+├── ke_net.[ch]        ← Wi-Fi STA + 极简 HTTP 客户端（可中断，域名解析 + 兜底 IP）
+├── ke_api.[ch]        ← 设备面接口（claim/上行/长轮询/下载/回执/latest）+ 极小 JSON
 ├── ke_led.[ch]        ← WS2812B 位翻转驱动 + 灯效
 ├── ke_keys.[ch]       ← 双键消抖 + 原始电平快读
 └── ke_wifi_shim.c     ← 补 AP 侧 lwip 引用的两个 CP-only 符号
+
+firmware/tools/
+├── build.sh           ← 同步到 SDK 并编译（没有 ke_local.h 也能编）
+├── cmd.py             ← 往串口发 CLI 命令：配 Wi-Fi/地址/配对码
+└── mon.py             ← 抓串口日志
 
 server/
 ├── app.py              ← FastAPI：两个认证面 + 全部接口
@@ -315,13 +327,18 @@ server/
 > 固件侧 `ke_net.c` 还是上一版的"编译期共享口令 + 人机共用路径"。下面前 3 步不需要硬件，
 > 第 4 步开始需要先把固件改到新协议（`/api/v1/device/<dev>/*` + claim 后的令牌）。
 
-1. 生成口令并起服务：`cd server && .venv/bin/python genpass.py`，
-   然后 `KINECHO_ADMIN_PASSWORD='...' ./run.sh`；浏览器 `http://localhost:8000` 登录、确认能录能放。
+1. 起服务：`cd server && ./run.sh`（首次会自动生成管理员口令写入 `server/.env.local`，已 gitignore）；
+   浏览器 `http://localhost:8000` 登录、确认能录能放。
 2. 配一台模拟设备：`tools/sim_device.py pair-code` 拿码 → `claim --code ...` → `listen`，
    网页说一句 → 终端应打印"收到 #N … 回报已播"。
 3. 验证吊销：网页或 `tools/sim_device.py revoke` → `listen` 应立刻 401。
-4. 改 `firmware/kinecho_check/ap/kinecho_config.h` 里的 `KE_SERVER_HOST`（域名或内网 IP），
-   `KE_TOKEN` 换成 claim 得到的那串（正式做法是写进 easyflash 配置区）。
-5. `firmware/tools/build.sh flash`，串口看日志：应出现 `连接 Wi-Fi "315home"`、`已联网，IP=…`、`就绪`。
-6. 按住 KEY1 说一句 → 网页应出现"孩子"的留言（灯：录音时红常亮，松手后恢复待机灯效 → 提示音）。
-7. 网页按住说话 → 设备绿灯呼吸 + 提示音 → 拍 KEY2 播放。
+4. `firmware/tools/build.sh flash`。没配 Wi-Fi/地址也能编译，设备会进"待配对"状态（琥珀三闪）。
+5. 串口配网（私密信息不写进源码、不进 git）：
+   ```bash
+   python3 firmware/tools/cmd.py "kinecho wifi <ssid> <pass>"
+   python3 firmware/tools/cmd.py "kinecho host <域名或内网IP> <端口>"
+   python3 firmware/tools/cmd.py "kinecho claim ABCD-EFGH" --wait 10
+   ```
+6. 串口看日志：应出现 `已联网，IP=… 服务端=…`、`配对完成：设备 kinecho 已就绪`、`就绪：按住 KEY1 …`。
+7. 按住 KEY1 说一句 → 网页应出现"孩子"的留言（灯：录音时红常亮，松手后恢复待机灯效 → 提示音）。
+8. 网页按住说话 → 设备绿灯呼吸 + 提示音 → 拍 KEY2 播放。

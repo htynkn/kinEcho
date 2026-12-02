@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: Apache-2.0
+/*
+ * 设备配置：easyflash 里存一份，编译期默认值兜底。
+ *
+ * 为什么要有配置区
+ * ------------------------------------------------------------------
+ * 设备没有屏幕，所以服务端地址、配对令牌、Wi-Fi 口令都不能靠"改代码重新烧录"
+ * 来改——那是最后手段，不是唯一手段。串口 CLI（现在）和配网页面（以后）写的是
+ * 同一份结构体，掉电不丢。
+ *
+ * 防砖约定
+ * ------------------------------------------------------------------
+ *   1. 整块结构存成 easyflash 的一个 blob，带 magic + version + crc32；
+ *   2. 读失败 / 校验不过 / 版本不认识 → 全部回落到 kinecho_config.h 的默认值；
+ *   3. 任何情况下都允许启动，绝不因为"配置坏了"卡死在半路；
+ *   4. 域名解析失败时可以用 fallback_ip 兜底（家里路由器的 DNS 有时会抽风）。
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define KE_CFG_MAGIC      0x4B454346u   /* "KECF" */
+#define KE_CFG_VERSION    1
+
+#define KE_CFG_HOST_LEN   64
+#define KE_CFG_IP_LEN     16
+#define KE_CFG_DEV_LEN    32
+#define KE_CFG_TOK_LEN    64
+#define KE_CFG_SSID_LEN   33
+#define KE_CFG_PASS_LEN   65
+
+typedef struct {
+	uint32_t magic;
+	uint16_t version;
+	uint16_t crc;
+
+	char     host[KE_CFG_HOST_LEN];      /* 域名或 IP */
+	char     fallback_ip[KE_CFG_IP_LEN]; /* DNS 挂了时的兜底 IP，可留空 */
+	uint16_t port;
+	uint8_t  tls;                        /* 0 = http；1 = https（固件还没实现 TLS） */
+	uint8_t  reserved;
+
+	char     device[KE_CFG_DEV_LEN];     /* 设备名，claim 时上报 */
+	char     token[KE_CFG_TOK_LEN];      /* 配对后拿到的 per-device token */
+	char     ssid[KE_CFG_SSID_LEN];
+	char     pass[KE_CFG_PASS_LEN];
+} ke_cfg_t;
+
+/* 从 easyflash 读取；没有/坏了就用编译期默认值。必须在 bk_init() 之后调用。 */
+void ke_config_init(void);
+
+/* 只读访问（永不返回 NULL） */
+const ke_cfg_t *ke_config(void);
+
+/*
+ * 下面这些 setter 只改内存里的副本，**不落盘**；
+ * 改完要调一次 ke_config_save() 才生效到下一次启动。
+ * 返回 false 表示参数不合法（太长/为空），此时内存里的值不变。
+ */
+bool ke_config_set_host(const char *host, int port);
+bool ke_config_set_fallback_ip(const char *ip);
+bool ke_config_set_device(const char *id);
+bool ke_config_set_wifi(const char *ssid, const char *pass);
+bool ke_config_set_tls(bool on);
+bool ke_config_set_token(const char *token);
+
+/* 写入 easyflash；返回 false 表示写失败（flash 坏/分区不够） */
+bool ke_config_save(void);
+
+/* 清掉 easyflash 里的记录并回落默认值（不自动落盘，调用方自己决定） */
+void ke_config_reset(void);
+
+/* token 非空 = 已经配对过 */
+bool ke_config_claimed(void);
+
+/* 往串口打一行完整配置（令牌只打前 6 位） */
+void ke_config_log(void);

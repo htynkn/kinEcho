@@ -19,13 +19,15 @@
 
 ```bash
 cd server
-.venv/bin/python genpass.py                    # 生成一个管理员口令，存进密码管理器
-KINECHO_ADMIN_PASSWORD='生成的口令' ./run.sh --tls
+./run.sh --tls        # 首次启动会自动生成管理员口令，写进 server/.env.local
 ```
 
+- 口令文件 `server/.env.local`（权限 600，**已在 `.gitignore` 里**）：本地调试再也不用每次 export；
+  想换口令就改这个文件，想用环境变量就 `KINECHO_ADMIN_PASSWORD='...' ./run.sh --tls` 盖掉它
+- 服务端**没有任何默认口令**：随机生成的不算共享秘密，不会变成“全网都知道的 dev-token”
+- 生产环境想强制“不给口令就不启动”：`KINECHO_NO_AUTOGEN=1 ./run.sh --tls`
 - 网页：`https://<IP>:8443`（第一次打开输管理员口令，登录状态保持 7 天）
 - 手机录音必须走 HTTPS（浏览器的硬性要求），`--tls` 会用 `tools/gen_cert.sh` 生成的证书
-- **没有 `KINECHO_ADMIN_PASSWORD` 不启动**。这个服务是要暴露到公网的，共享的默认口令等于没有防护
 
 配设备：
 
@@ -59,7 +61,8 @@ KINECHO_ADMIN_PASSWORD='生成的口令' ./run.sh --tls
 
 | 变量 | 默认 | 说明 |
 |---|---|---|
-| `KINECHO_ADMIN_PASSWORD` | — | **必填**，网页登录口令；缺了直接拒绝启动 |
+| `KINECHO_ADMIN_PASSWORD` | 自动生成 | 网页登录口令。优先用环境变量，其次 `server/.env.local`，都没有就随机生成一个写进 `.env.local` |
+| `KINECHO_NO_AUTOGEN` | `0` | 设 `1` = 没口令就不启动（生产环境推荐） |
 | `KINECHO_DATA_DIR` | `server/data` | SQLite + WAV 存放目录 |
 | `KINECHO_DEVICE_ID` | `kinecho` | 默认设备名（claim 时没指定就用它） |
 | `KINECHO_COOKIE_SECURE` | `1` | 本地 http 调试时设 `0`（`run.sh` 自动处理） |
@@ -100,10 +103,10 @@ KINECHO_ADMIN_PASSWORD='生成的口令' ./run.sh --tls
 |---|---|---|
 | POST | `/api/v1/devices/claim` | 配对码换设备令牌（**唯一免认证的写接口**） |
 | POST | `/api/v1/device/{device}/messages` | 孩子说的话（裸 WAV） |
-| GET | `/api/v1/device/{device}/inbox?wait=&after=` | 长轮询待播队列 |
-| GET | `/api/v1/device/{device}/messages/{id}/audio` | 取下行音频 |
+| GET | `/api/v1/device/{device}/inbox?wait=&after=` | 长轮询待播队列 || GET | `/api/v1/device/{device}/messages/{id}/audio` | 取下行音频 |
 | POST | `/api/v1/device/{device}/messages/{id}/played` | 播放完成回执（幂等） |
 | POST | `/api/v1/device/{device}/heartbeat` | 心跳（可选） |
+| GET | `/api/v1/device/{device}/latest` | 最新一条下行留言的 id（长按重播用） |
 
 `GET /api/v1/health` 免认证，给反代和 uptime 检查用。
 
@@ -145,7 +148,7 @@ server/
 └── data/           运行后生成：kinecho.db + <device>/<id>.wav
 ```
 
-数据全在 `data/` 目录里：整机备份就 `tar` 整个目录（**和口令一起备份**，否则重装机器会进不去）；
+数据全在 `data/` 目录里：整机备份就 `tar` 整个目录（**和 `.env.local` 里的口令一起备份**，否则重装机器会进不去）；
 想清空就在网页上「清空全部」，文件同时删除；另有 7 天自动留存策略。
 
 ## 7. 放到公网时

@@ -302,6 +302,49 @@ def test_inbox_only_down(k):
     assert up["direction"] == "up"
 
 
+def test_inbox_limit_caps_response(k):
+    """固件解析缓冲区有限，服务器必须能按设备请求的数量限制返回。"""
+    token = claim(k)
+    for _ in range(5):
+        web_upload(k)
+    capped = k.anon.get(
+        f"/api/v1/device/{DEVICE}/inbox?wait=0&limit=2", headers=dev_headers(token)
+    ).json()
+    assert len(capped["messages"]) == 2
+    full = k.anon.get(
+        f"/api/v1/device/{DEVICE}/inbox?wait=0", headers=dev_headers(token)
+    ).json()
+    assert len(full["messages"]) == 5
+
+
+def test_latest_is_down_only(k):
+    """长按 KEY2 重播的必须是父母说的话，不能把孩子自己的录音重放一遍。"""
+    token = claim(k)
+    empty = k.anon.get(f"/api/v1/device/{DEVICE}/latest", headers=dev_headers(token)).json()
+    assert empty["id"] == 0
+
+    down = web_upload(k)
+    latest = k.anon.get(f"/api/v1/device/{DEVICE}/latest", headers=dev_headers(token)).json()
+    assert latest["id"] == down["id"]
+
+    # 孩子又说了一句（上行 id 更大），latest 仍然指向父母那条
+    dev_upload(k, token)
+    latest = k.anon.get(f"/api/v1/device/{DEVICE}/latest", headers=dev_headers(token)).json()
+    assert latest["id"] == down["id"]
+
+    # 播过之后依然是"最新一条"（重播功能就是要不管听过没有）
+    k.anon.post(
+        f"/api/v1/device/{DEVICE}/messages/{down['id']}/played", headers=dev_headers(token)
+    )
+    latest = k.anon.get(f"/api/v1/device/{DEVICE}/latest", headers=dev_headers(token)).json()
+    assert latest["id"] == down["id"]
+
+
+def test_latest_requires_device_token(k):
+    assert k.anon.get(f"/api/v1/device/{DEVICE}/latest").status_code == 401
+    assert k.client.get(f"/api/v1/device/{DEVICE}/latest").status_code == 401
+
+
 def test_inbox_long_poll_wakes_up(k):
     """长轮询要在新留言写入后尽快返回，不能等满 wait。"""
     token = claim(k)

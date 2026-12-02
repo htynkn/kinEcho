@@ -44,6 +44,18 @@ rsync -a --delete \
       --exclude 'cp/config/bk7257/sub.bin' \
       "$SRC"/ "$PROJ"/
 
+# 私密配置不进 git：没有就提醒一句，但不阻止编译。
+# 设备这时是“待配对”状态，用串口 `kinecho host/wifi/claim` 配就行。
+if [ ! -f "$SRC/ap/ke_local.h" ]; then
+    echo "==> 提示：没有 ap/ke_local.h，按空默认值编译（串口可配）"
+    echo "    想预置 Wi-Fi/地址：cp ap/ke_local.h.example ap/ke_local.h 然后填值"
+fi
+
+# ke_local.h 是 __has_include 引入的，ninja 的依赖文件里没有它：
+# 新建/删除/修改这个文件不会自动重编。把唯一 include 它的源文件碰一下，
+# 代价是一个文件重编，换来“改了配置一定生效”。
+touch "$PROJ/ap/ke_config.c"
+
 for chip in bk7258 bk7257; do
     if [ ! -f "$PROJ/cp/config/$chip/sub.bin" ] \
        && [ -f "$SDK_DIR/projects/app/cp/config/$chip/sub.bin" ]; then

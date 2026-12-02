@@ -20,6 +20,8 @@
 #include <driver/gpio.h>
 
 #include "kinecho_config.h"
+#include "ke_config.h"
+#include "ke_cli.h"
 #include "ke_led.h"
 #include "ke_keys.h"
 #include "ke_audio.h"
@@ -61,6 +63,8 @@ static volatile bool s_play_cut_by_key2;
 static bool s_key1_armed;
 
 /* ---------------------------------------------------------------- 队列 */
+
+static void refresh_idle_led(void);   /* 定义在下面，do_claim 里会用到 */
 
 static bool queue_contains(int id)
 {
@@ -107,6 +111,10 @@ static volatile bool s_tap_pending[KE_KEY_COUNT];
 
 static int abort_on_key1(void)
 {
+	/* 串口排了配对请求时也让长轮询/下载提前返回，几十毫秒内就能执行 */
+	if (ke_cli_claim_pending()) {
+		return 1;
+	}
 	if (s_key1_armed && ke_key_raw_down(KE_KEY_1)) {
 		s_tap_pending[KE_KEY_1] = true;
 		return 1;
@@ -117,6 +125,9 @@ static int abort_on_key1(void)
 static int abort_on_any_key(void)
 {
 	int hit = 0;
+	if (ke_cli_claim_pending()) {
+		return 1;
+	}
 	if (s_key1_armed && ke_key_raw_down(KE_KEY_1)) {
 		s_tap_pending[KE_KEY_1] = true;
 		hit = 1;
@@ -129,6 +140,39 @@ static int abort_on_any_key(void)
 		}
 	}
 	return hit;
+}
+
+/* ---------------------------------------------------------------- 配对 */
+
+/* 用串口给的配对码换设备令牌；成功就写进 easyflash。
+ * 整个过程几十毫秒到一两秒，不用单独开任务，直接在 app_task 里顺序做。 */
+static void do_claim(const char *code)
+{
+	KE_LOG("配对：用 %s 换设备令牌 …\r\n", code);
+
+	if (!ke_net_wifi_online() && !ke_net_wifi_connect(20000)) {
+		KE_LOG("配对失败：Wi-Fi 没连上（先 `kinecho wifi <ssid> <pass>`）\r\n");
+		ke_led_flash_red();
+		return;
+	}
+
+	char token[KE_CFG_TOK_LEN];
+	if (ke_api_claim(code, token, sizeof(token)) != 0) {
+		KE_LOG("配对失败：配对码可能已过期/已用过，网页上重新生成一个\r\n");
+		ke_led_flash_red();
+		return;
+	}
+
+	ke_config_set_token(token);
+	if (!ke_config_save()) {
+		/* 不阻断使用，但要大声说出来：下次重启就丢令牌了 */
+		KE_LOG("！！配对成功但令牌没写进 flash，重启会丢\r\n");
+	}
+	ke_audio_beep(KE_BEEP_OK);
+	KE_LOG("配对完成：设备 %s 已就绪\r\n", ke_config()->device);
+
+	s_newest_id = ke_api_latest_id();
+	refresh_idle_led();
 }
 
 /* ---------------------------------------------------------------- 录音上传 */
@@ -420,6 +464,28 @@ static void app_task(void *arg)
 	while (1) {
 		ke_keys_poll();
 
+		/* 串口 `kinecho claim <配对码>` 排过来的请求：优先处理，
+		 * 因为它已经把正在挂着的长轮询打断了（abort_on_* 里判断）。 */
+		const char *claim_code = ke_cli_take_claim_code();
+		if (claim_code) {
+			do_claim(claim_code);
+			continue;
+		}
+
+		/* 没配对就只能等配：录了也传不出去，不如用灯和日志把原因说清楚。 */
+		if (!ke_config_claimed()) {
+			static bool told;
+			ke_led_set_state(KE_LED_SETUP);
+			if (!told) {
+				told = true;
+				KE_LOG("还没配对：串口输 `kinecho claim <配对码>`"
+				       "（配对码在网页“添加设备”里拿）\r\n");
+				ke_config_log();
+			}
+			rtos_delay_milliseconds(200);
+			continue;
+		}
+
 		/* 开机 20 秒内每 2 秒打一次引脚原始电平，方便核对接线/极性 */
 		if (rtos_get_time() - boot_ms < 20000 && ++raw_div % 100 == 0) {
 			ke_keys_log_raw("alive");
@@ -527,6 +593,10 @@ int main(void)
 {
 	BK_LOGI(TAG, "KinEcho 启动\r\n");
 	bk_init();
+
+	/* 配置必须在用网之前读：easyflash 在 bk_init() 里已经初始化好了 */
+	ke_config_init();
+	ke_cli_init();
 
 	ke_led_init();
 	ke_keys_init();

@@ -275,9 +275,24 @@ class Store:
                    WHERE device = ? AND direction = 'down' AND deleted_at IS NULL
                      AND played_at IS NULL AND id > ?
                    ORDER BY id ASC LIMIT ?""",
-                (device, after, limit),
+                (device, after, max(1, min(limit, 32))),
             ).fetchall()
         return [_row_to_message(r) for r in rows]
+
+    def latest_message(self, device: str, direction: str = DIRECTION_DOWN) -> dict | None:
+        """该设备最新一条指定方向的消息（不管听过/播过没有）。
+
+        设备长按 KEY2 “重播最新一条”用的就是这个。必须是**下行**：否则孩子
+        刚说完一句时，重播会把自己刚才的录音再放一遍。
+        """
+        with self._lock:
+            row = self._db.execute(
+                """SELECT * FROM messages
+                   WHERE device = ? AND direction = ? AND deleted_at IS NULL
+                   ORDER BY id DESC LIMIT 1""",
+                (device, direction),
+            ).fetchone()
+        return _row_to_message(row) if row else None
 
     def mark_played(self, msg_id: int, device: str | None = None) -> dict | None:
         sql = "UPDATE messages SET played_at = ? WHERE id = ? AND played_at IS NULL"
