@@ -164,6 +164,17 @@ bool ke_config_claimed(void)
 	return ke_config()->token[0] != '\0';
 }
 
+void ke_config_snapshot(ke_cfg_t *out)
+{
+	*out = s_cfg;
+}
+
+void ke_config_restore(const ke_cfg_t *in)
+{
+	/* 只恢复内存副本，不碰 flash：调用方确认好用之后才 save */
+	s_cfg = *in;
+}
+
 /* ---------------------------------------------------------------- setter */
 
 bool ke_config_set_host(const char *host, int port)

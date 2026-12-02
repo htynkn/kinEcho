@@ -132,10 +132,31 @@ int ke_audio_record(int16_t *dst, int max_samples)
 		(void)AUD_REG(A_DMIC_PORT);
 	}
 
+	/* 双键同时按住 = 要进配网的信号。在录音循环里检测是必需的，
+	 * 因为按 KEY1 会立刻开始录音并把主循环卡在这里最多 20 秒。 */
+	uint32_t both_since = 0;
+	int both_div = 0;
+
 	while (n < max_samples) {
 		/* 每个样点都看一眼按键，松手立刻停（32 kHz → 31 µs 一次） */
 		if (!ke_key_raw_down(KE_KEY_1)) {
 			break;
+		}
+		if (ke_key_raw_down(KE_KEY_2)) {
+			/* 不用每个样点都读时钟：512 样点（≈16 ms）查一次足够 */
+			if (both_since == 0) {
+				both_since = rtos_get_time();
+				both_div = 0;
+			} else if (++both_div >= 512) {
+				both_div = 0;
+				if (rtos_get_time() - both_since >= KE_SETUP_HOLD_MS) {
+					KE_LOG("双键按住 %d ms，转配网模式\r\n", KE_SETUP_HOLD_MS);
+					return KE_REC_SETUP;
+				}
+			}
+		} else {
+			both_since = 0;
+			both_div = 0;
 		}
 		if (!(AUD_REG(A_FIFO_ST) & DMIC_EMPTY)) {
 			dst[n++] = (int16_t)(AUD_REG(A_DMIC_PORT) & 0xFFFF);

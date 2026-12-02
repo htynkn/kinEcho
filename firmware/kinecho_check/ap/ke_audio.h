@@ -22,8 +22,12 @@ typedef enum {
 /* 打开功放关断脚、初始化 I2S(16 kHz) 与 DMIC(32 kHz) */
 void ke_audio_init(void);
 
-/* 录音：录到 KEY1 松开或写满 max_samples 为止，返回 32 kHz 样点数 */
+/* 录音：录到 KEY1 松开或写满 max_samples 为止，返回 32 kHz 样点数。
+ *
+ * 特殊返回 KE_REC_SETUP：录音过程中同时按住两个键 ≥ KE_SETUP_HOLD_MS，
+ * 说明用户要进配网而不是说话的。调用方应丢弃这段录音。 */
 int ke_audio_record(int16_t *dst, int max_samples);
+#define KE_REC_SETUP  (-100)
 
 /* 32 kHz PCM → 16 kHz 单声道 16 bit WAV（去直流 + 自适应增益）。
  * 返回写入 wav 的字节数，失败返回负数。cap 至少要为 samples*2/2 + 44。 */

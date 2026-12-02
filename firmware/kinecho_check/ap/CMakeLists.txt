@@ -3,6 +3,8 @@ set(srcs
     ap_main.c
     ke_config.c
     ke_cli.c
+    ke_setup.c
+    ke_web.c
     ke_led.c
     ke_keys.c
     ke_audio.c

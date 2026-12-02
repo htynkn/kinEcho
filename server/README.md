@@ -32,7 +32,10 @@ cd server
 配设备：
 
 1. 手机上登录网页 → 点提示条上的「添加设备 / 重新配对」→ 拿到一次性配对码（形如 `ABCD-EFGH`，10 分钟有效）
-2. 填进设备的配网页面（或开发期用 `sim_device.py claim`）
+2. 把配对码交给设备，两种方式：
+   - **配网页（推荐）**：设备上同时按住两个键 5 秒 → 手机连热点 `KinEcho-Setup` →
+     打开 `http://192.168.188.1/` → 填 Wi-Fi、服务端地址、配对码
+   - **开发期**：`tools/sim_device.py claim --code ABCD-EFGH`
 3. 设备换到自己的令牌存进 flash，之后所有请求都带这个令牌；同一个面板里可以随时「移除」设备
 
 ## 2. 认证模型（为什么不是一个口令）
@@ -177,4 +180,5 @@ kinecho.example.com {
 - **不做音频转码**：只接受 16 kHz 单声道 16 bit WAV（设备端和网页端自己就是这个格式）
 - **限速是进程内的**：单进程 uvicorn 够用；以后开多 worker 要把限速挪到反代
 - **设备密钥存在 flash**：拿到实物并把 flash 读出来的人可以冒充那台设备。防这个需要 OTP/eFuse 或 mTLS，属于后续加固
-- **固件侧还没跟上**：`firmware/kinecho_check/ap/` 目前仍是"编译期共享口令"的老协议，见 `docs/protocol.md` §8 的迁移说明
+- **固件侧**：已迁移到设备面协议（claim + per-device token + easyflash 配置 + 串口/配网页两种配网）。
+  还没做的是 **TLS**：配网和串口都只接受 `http://`，填 `https://` 会明确报错——见 `docs/protocol.md`

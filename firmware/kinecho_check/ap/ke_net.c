@@ -105,6 +105,17 @@ void ke_net_wifi_restart(void)
 	bk_wifi_sta_connect();
 }
 
+void ke_net_wifi_reconfigure(void)
+{
+	/* 不复位 s_wifi_started 的话，ke_net_wifi_connect() 会继续用旧的 SSID，
+	 * 配网时就会“新密码存进去了但还是连旧 Wi-Fi”。 */
+	if (s_wifi_started) {
+		bk_wifi_sta_disconnect();
+		rtos_delay_milliseconds(300);
+		s_wifi_started = false;
+	}
+}
+
 /* ---------------------------------------------------------------- 解析地址 */
 
 /*

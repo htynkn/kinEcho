@@ -71,6 +71,14 @@ bool ke_config_save(void);
 /* 清掉 easyflash 里的记录并回落默认值（不自动落盘，调用方自己决定） */
 void ke_config_reset(void);
 
+/*
+ * 快照/回滚：配网时先备一份，改完试不通就整体恢复。
+ * 无屏设备一旦留下半套配置（新 Wi-Fi + 旧令牌）就没法从设备上看出来，
+ * 所以配网流程靠这两下保证“要么全成，要么原样”。
+ */
+void ke_config_snapshot(ke_cfg_t *out);
+void ke_config_restore(const ke_cfg_t *in);
+
 /* token 非空 = 已经配对过 */
 bool ke_config_claimed(void);
 

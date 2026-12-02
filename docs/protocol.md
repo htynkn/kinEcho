@@ -207,12 +207,15 @@ sessions(token_hash, created_at, expires_at)
 | **没有新留言时拍 KEY2** | 重听最近一条（本地记住的那条） |
 | **KEY2 长按 ≥0.8 s** | 无条件重播**服务端最新一条**（不管之前听过没有；重启后也能用，开机时会先问一次最新 id） |
 | **有网络操作时按住 KEY1** | 中断当前请求，优先录音 |
+| **两键同时按住 ≥ 5 s** | 进配网模式（开放热点 `KinEcho-Setup` + `http://192.168.188.1/`）；录音中也能触发，会放弃这段录音 |
+| **配网中按任意键** | 退出配网模式（进配网时正按着两个键，所以要先松开一次才认按键） |
 
 ### 4.2 单灯语义（颜色 × 节奏，严格互斥）
 
 | 状态 | 颜色 | 节奏 | 说明 |
 |---|---|---|---|
 | 正在连 Wi-Fi / 重连 | 琥珀 | 慢闪 1 Hz（亮 300 ms） | 开机、掉线重连 |
+| 待配对 / 配网中 | 琥珀 | 三闪 / 2 s | 还没 claim，需要配网；与“连 Wi-Fi”的慢闪区分 |
 | 录音中 | 红 | 常亮 | 孩子最需要看到的"我在听你说" |
 | 上传/下载中 | 不变 | — | 网络收发不占灯（否则手机一发消息灯就乱闪） |
 | 有新留言没听 | 绿 | 呼吸 2.4 s | 待机时唯一的提示，柔和不打扰 |
@@ -229,15 +232,40 @@ sessions(token_hash, created_at, expires_at)
             ┌──────────────────────────────────────────────┐
             │                 app_task 主循环               │
             │                                              │
-  按键轮询 ─┤ KEY2 → 取下一条(必要时下载) → 播放 → 回执      │
-  (10 ms)   │ KEY1 → 录音 → WAV 编码 → 上传 → 提示音        │
+  按键轮询 ─┤ 两键 5 s → 配网（softap + 配网页 + claim）    │
+  (10 ms)   │ KEY2 → 取下一条(必要时下载) → 播放 → 回执      │
+            │ KEY1 → 录音 → WAV 编码 → 上传 → 提示音        │
             │ 空闲 → 预取队列头 → 长轮询(20 s，可被 KEY1 打断) │
             └──────────────────────────────────────────────┘
 ```
 
-刻意**只用两个任务**：`app_task`（业务，顺序）+ `ke_led_task`（20 ms 画灯）。
+刻意**只用两个常驻任务**：`app_task`（业务，顺序）+ `ke_led_task`（20 ms 画灯）；
+配网时额外起一个 `ke_web` 任务跑配网页，退出配网就结束。
 所有可能长时间阻塞的动作（`recv` 40 ms 切片、I2S 逐样点写）都带 abort 回调，
 所以不需要队列/锁/信号量，也不会因为阻塞而错过按键。
+
+### 4.4 配网（无屏设备的“设置界面”）
+
+```
+两键同时按住 ≥ 5 s
+  → LED 琥珀三闪 + 两声提示音，起开放热点 KinEcho-Setup（DHCP 自分配、默认 192.168.188.x）
+  → 家长手机连热点，浏览器打开 http://192.168.188.1/
+      （AP 侧 DNS 服务器一律回 REFUSED，做不了域名劫持，所以用固定 IP）
+  → 页面填四项：Wi-Fi 名称/密码、服务端地址（http://IP:8000）、配对码
+  → 设备：改配置 → 重连 STA → POST /api/v1/devices/claim → 拿设备令牌
+      ✓ 成功：存 easyflash，页面显示成功，8 s 后关热点进待机
+      ✗ 失败：**整体回滚**到进配网前的配置，页面显示原因，可重试
+  → 5 分钟没配完 / 按任意键：关热点，按原配置回到正常模式
+```
+
+几个刻意的取舍：
+
+| 取舍 | 原因 |
+|---|---|
+| 固定 IP，不做 DNS 劫持 | SDK 的 AP 侧 DNS 只会回 REFUSED；页面对任何未知路径都 302 回门口页，手机的 captive 探测能沾就沾 |
+| `/save` 先回 202，结果靠 `/status` 轮询 | 连 STA 会切射频信道，回复很可能断掉；不能把结果托在同一个请求上 |
+| 失败整体回滚 | 无屏设备上“半套配置”（新 Wi-Fi + 旧令牌）无法从设备侧发现 |
+| 配网不管安全，配对码才管 | 热点是开放的，但谁能让设备指向自己的服务器，取决于谁能登录服务端拿到配对码 |
 
 ---
 
@@ -299,6 +327,8 @@ firmware/kinecho_check/ap/
 ├── ke_local.h.example ← 私密配置模板（Wi-Fi/地址/令牌）；复制成 ke_local.h，后者在 .gitignore
 ├── ke_config.[ch]     ← 配置区：easyflash 存一份，带 magic/version/crc32，坏了回落默认值
 ├── ke_cli.[ch]        ← 串口命令 `kinecho show|host|wifi|device|tls|claim|reset`
+├── ke_setup.[ch]      ← 配网模式：softap + 改配置 + 重连 + claim，失败整体回滚
+├── ke_web.[ch]        ← 迷你 HTTP 服务器（80 端口）+ 内联 HTML 配网页（3.4 KB）
 ├── ap_main.c          ← 按键/录音/上传/轮询/播放 的状态机（读这个就懂全流程）
 ├── ke_audio.[ch]      ← DMIC 录音、WAV 编解码、I2S 播放、提示音
 ├── ke_net.[ch]        ← Wi-Fi STA + 极简 HTTP 客户端（可中断，域名解析 + 兜底 IP）
@@ -332,13 +362,16 @@ server/
 2. 配一台模拟设备：`tools/sim_device.py pair-code` 拿码 → `claim --code ...` → `listen`，
    网页说一句 → 终端应打印"收到 #N … 回报已播"。
 3. 验证吊销：网页或 `tools/sim_device.py revoke` → `listen` 应立刻 401。
-4. `firmware/tools/build.sh flash`。没配 Wi-Fi/地址也能编译，设备会进"待配对"状态（琥珀三闪）。
-5. 串口配网（私密信息不写进源码、不进 git）：
-   ```bash
-   python3 firmware/tools/cmd.py "kinecho wifi <ssid> <pass>"
-   python3 firmware/tools/cmd.py "kinecho host <域名或内网IP> <端口>"
-   python3 firmware/tools/cmd.py "kinecho claim ABCD-EFGH" --wait 10
-   ```
+5. `firmware/tools/build.sh flash`。没配 Wi-Fi/地址也能编译，设备会进"待配对"状态（琥珀三闪）。
+6. 配网（二选一）：
+   - **配网页**：同时按住两个键 5 秒 → 手机连 `KinEcho-Setup` → 打开 `http://192.168.188.1/`
+     → 填 Wi-Fi、服务端地址、配对码 → 看页面上的结果
+   - **串口**：
+     ```bash
+     python3 firmware/tools/cmd.py "kinecho wifi <ssid> <pass>"
+     python3 firmware/tools/cmd.py "kinecho host <域名或内网IP> <端口>"
+     python3 firmware/tools/cmd.py "kinecho claim ABCD-EFGH" --wait 10
+     ```
 6. 串口看日志：应出现 `已联网，IP=… 服务端=…`、`配对完成：设备 kinecho 已就绪`、`就绪：按住 KEY1 …`。
 7. 按住 KEY1 说一句 → 网页应出现"孩子"的留言（灯：录音时红常亮，松手后恢复待机灯效 → 提示音）。
 8. 网页按住说话 → 设备绿灯呼吸 + 提示音 → 拍 KEY2 播放。

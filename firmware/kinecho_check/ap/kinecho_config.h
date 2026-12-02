@@ -67,6 +67,7 @@
 
 #define KE_REC_MAX_MS         20000     /* 单条录音上限（松手/到点都停） */
 #define KE_REC_MIN_MS         400       /* 太短的按下当误触丢掉 */
+#define KE_SETUP_HOLD_MS      5000      /* 两个键同时按住多久进配网模式 */
 #define KE_MAX_MSG_BYTES      (2 * 1024 * 1024)   /* 与服务端上限一致 */
 #define KE_MAX_QUEUE          8         /* 本地最多记住多少条待播留言 */
 
