@@ -115,6 +115,21 @@
 6. WS2812B 由 3.3V 供电，蓝/白通道会偏暗，单灯状态配色只用红 / 绿 / 琥珀；若改 5V 供灯则数据线必须加电平转换
 7. 只有一颗指示灯，各状态的闪烁节奏必须严格错开（参见 `hardware/schematic-plan.md` 的单灯状态语义表）
 
+## 自动化验证
+
+推 PR 会自动跑下面这些（`.github/workflows/`），本地等价命令也列出来了：
+
+| Workflow | 查什么 | 本地等价 |
+|---|---|---|
+| **Server** | 双认证面 / 配对码一次性 / 令牌归属 / 限速 / 吊销 / 留存 / CSRF（pytest，3.11 + 3.12）；另含两条契约：缺口令拒绝启动、`NO_AUTOGEN=1` 时不给口令就不启动 | `server/.venv/bin/python -m pytest server/tests -q` |
+| **Firmware · static** | 配网页：从 C 字面量还原 HTML → 标签闭合 + 表单字段 + `node --check`；内置 TLS 信任锚：PEM 可解析 + SHA-256 与钉住值一致；公开配置里没有写死 Wi-Fi/地址/令牌 | `python3 tools/checks/check_portal.py` 等 |
+| **Firmware · build** | 真编一次 bk7258（SDK 与 arm-none-eabi 10.3 走缓存），产出 `all-app.bin` 并附上 Flash 占用 | `firmware/tools/build.sh` |
+| **Hygiene** | 私密文件没被跟踪（`ke_local.h` / `.env.local` / `certs/` / `data/`）、历史泄露过的字面量没有回来、`.gitignore` 规则真的生效 | `python3 tools/checks/check_no_secrets.py` |
+| **Enclosure** | PCB 锚点校验 + 参数化建模 + 印刷件导出 | `cd enclosure && uv run enclosure.py` |
+
+> Firmware · build 首次要拉 826 MB 的 SDK（gitee 镜像）+ 149 MB 工具链，约 10 分钟；
+> 之后走缓存约 3~4 分钟。C 代码改动建议本地先跑一遍 `build.sh`。
+
 ## 相关文档
 
 详细项目文档（演示视频、原理图解析、组装流程、实物图）见后续补充的 `docs/` 目录。

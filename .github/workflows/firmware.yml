@@ -1,0 +1,218 @@
+name: Firmware
+
+# 固件两道关：
+#   static —— 不需要 SDK，秒级。查配网页（内联 HTML/JS/表单字段）和内置信任锚指纹。
+#   build  —— 真编一次 bk7258（SDK 826 MB + 工具链 149 MB，首次约 10 分钟，之后走缓存）。
+#             本地等价：firmware/tools/build.sh
+#
+# 为什么 static 值得单独存在：ke_web.c 里那段 HTML 是一个巨型 C 字符串字面量，
+# 少个引号/错个 JS 语法编译器不会报错，但手机打开配网页就是白屏 —— 只能上板才发现。
+
+on:
+  pull_request:
+    paths:
+      - "firmware/**"
+      - "tools/checks/**"
+      - "docs/protocol.md"
+      - ".github/workflows/firmware.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "firmware/**"
+      - "tools/checks/**"
+      - "docs/protocol.md"
+      - ".github/workflows/firmware.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  static:
+    name: 静态检查（不需要 SDK）
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Environment
+        run: |
+          python3 --version
+          node --version
+
+      - name: 配网页（HTML 闭合 / 表单字段 / 内联 JS 语法）
+        run: python3 tools/checks/check_portal.py
+
+      - name: 内置信任锚指纹（Let's Encrypt ISRG Root X1 + X2）
+        run: python3 tools/checks/check_ca.py
+
+      - name: 固件配置自检（私密项必须留在 ke_local.h）
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          cfg = pathlib.Path("firmware/kinecho_check/ap/kinecho_config.h").read_text()
+          problems = []
+          # 公开的构建配置里不该出现真实地址/口令/令牌的字面量
+          for needle in ('KE_WIFI_SSID', 'KE_SERVER_HOST', 'KE_TOKEN'):
+              for line in cfg.splitlines():
+                  s = line.strip()
+                  if s.startswith('#define ' + needle) and '"' in s:
+                      value = s.split('"')[1] if s.count('"') >= 2 else ''
+                      if value:
+                          problems.append(f'{needle} 在公开配置里被写死了：{value[:12]}…')
+          # 这几个默认值必须存在（没有 ke_local.h 时靠它们判断"还没配"）
+          for needle in ('KE_TLS_CA_PEM', 'KE_SETUP_HOLD_MS', 'KE_DEVICE_ID'):
+              if needle not in cfg:
+                  problems.append(f'缺少 {needle} 的默认值')
+          if problems:
+              print("配置检查未通过：")
+              for p in problems:
+                  print("  -", p)
+              sys.exit(1)
+          print("固件配置检查通过：公开配置里没有私密项，默认值齐全")
+          PY
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Firmware static checks"
+            echo ""
+            echo "| 检查 | 说明 |"
+            echo "| --- | --- |"
+            echo "| 配网页 | C 字面量还原 → HTML 标签闭合 + 表单字段 + node --check |"
+            echo "| 信任锚 | PEM 可解析 + SHA-256 与钉住的值一致 |"
+            echo "| 配置 | 公开配置里没有写死的 Wi-Fi/地址/令牌 |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: 编译 bk7258（arm-none-eabi 10.3）
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    needs: static
+    env:
+      # GitHub 托管 runner 的 HOME 固定是 /home/runner；这里写死是因为
+      # cache 的 path 需要字面量路径（不展开 shell 变量）
+      HOME_DIR: /home/runner
+      SDK_BRANCH: release/v3.1.1.9
+      TOOLCHAIN_VER: gcc-arm-none-eabi-10.3-2021.10
+      SDK_DIR: /home/runner/armino/bk_avdk_smp
+      TOOLCHAIN_DIR: /home/runner/armino/toolchain/gcc-arm-none-eabi-10.3-2021.10/bin
+      KE_PY_SHIM: /home/runner/.ke-pyshim
+      KE_VENV: /home/runner/.ke-venv
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # SDK 与工具链各缓存一份：冷启动约 10 分钟，热启动 3~4 分钟
+      - name: Cache SDK
+        id: cache-sdk
+        uses: actions/cache@v6
+        with:
+          path: /home/runner/armino/bk_avdk_smp
+          key: sdk-bk_avdk_smp-${{ env.SDK_BRANCH }}-v1
+
+      - name: Cache toolchain
+        id: cache-toolchain
+        uses: actions/cache@v6
+        with:
+          path: /home/runner/armino/toolchain
+          key: toolchain-${{ env.TOOLCHAIN_VER }}-v1
+
+      # 无条件装：即使 SDK/工具链缓存全命中，后面的 "Python deps" 也要用 uv
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+
+      - name: Clone SDK（gitee 镜像，带重试）
+        if: steps.cache-sdk.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME_DIR/armino"
+          # 826 MB，GitHub 的 runner 拉 gitee 有时会抖一下，重试 3 次
+          for attempt in 1 2 3; do
+            echo "==> clone 尝试 $attempt"
+            rm -rf "$SDK_DIR"
+            if git clone --depth 1 -b "$SDK_BRANCH" \
+                 https://gitee.com/bekencorp/bk_avdk_smp.git "$SDK_DIR"; then
+              du -sh "$SDK_DIR"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::SDK 克隆失败（gitee 镜像不可达或限流）。可以稍后重跑，或在本地执行 firmware/tools/build.sh。"
+          exit 1
+
+      - name: Download toolchain（华为云镜像）
+        if: steps.cache-toolchain.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "$HOME_DIR/armino/toolchain"
+          curl -fL --retry 3 --retry-delay 5 -o /tmp/gcc103.tar.bz2 \
+            "https://mirrors.huaweicloud.com/openharmony/compiler/gcc-arm-none-eabi/10.3/linux/gcc-arm-none-eabi-10.3-2021.10-x86_64-linux.tar.bz2"
+          tar -xjf /tmp/gcc103.tar.bz2 -C "$HOME_DIR/armino/toolchain"
+          rm -f /tmp/gcc103.tar.bz2
+
+      - name: Verify toolchain
+        run: |
+          "$TOOLCHAIN_DIR/arm-none-eabi-gcc" --version | head -1
+          "$TOOLCHAIN_DIR/arm-none-eabi-gcc" --version | head -1 | grep -q "10.3.1" \
+            || { echo "::error::工具链不是 10.3-2021.10，Armino 的 -mcmse 参数编不过"; exit 1; }
+
+      # SDK 的构建脚本要 click_option_group / pycryptodome / kconfiglib 等；
+      # build.sh 支持 KE_PY_SHIM 把 python3 指过去，路径固定才能复用 CMake 缓存。
+      - name: Python deps for SDK build
+        run: |
+          uv venv --python 3.12 "$KE_VENV"
+          uv pip install --python "$KE_VENV/bin/python" \
+            click_option_group pycryptodome cryptography kconfiglib openpyxl
+          mkdir -p "$KE_PY_SHIM"
+          ln -sf "$KE_VENV/bin/python" "$KE_PY_SHIM/python3"
+          "$KE_PY_SHIM/python3" -c "import click_option_group, Crypto, kconfiglib; print('sdk python deps ok')"
+
+      - name: Build
+        working-directory: firmware/tools
+        run: |
+          # 没有 ke_local.h 是正常状态：按空默认值编译，设备进"待配对"
+          ./build.sh 2>&1 | tee /tmp/build.log
+
+      - name: Check artifacts
+        run: |
+          BIN="$SDK_DIR/projects/kinecho_check/build/bk7258/kinecho_check/package/all-app.bin"
+          ls -l "$BIN"
+          test -s "$BIN" || { echo "::error::没有产出 all-app.bin"; exit 1; }
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Firmware build (bk7258)"
+            echo ""
+            if [ -f /tmp/build.log ]; then
+              echo "#### Flash 占用"
+              echo '```'
+              grep -E '^FLASH' /tmp/build.log || echo "(没有解析到 FLASH 行)"
+              echo '```'
+              echo "#### 32K / DMIC / I2S 生效值"
+              echo '```'
+              grep -E '^\s+(CP|AP):' /tmp/build.log || echo "(没有解析到配置核对行)"
+              echo '```'
+            fi
+            BIN="$SDK_DIR/projects/kinecho_check/build/bk7258/kinecho_check/package/all-app.bin"
+            if [ -f "$BIN" ]; then
+              echo "产物：\`$(basename "$BIN")\` $(du -h "$BIN" | cut -f1)"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v7
+        with:
+          name: kinecho-firmware-${{ github.run_number }}
+          path: /home/runner/armino/bk_avdk_smp/projects/kinecho_check/build/bk7258/kinecho_check/package/all-app.bin
+          if-no-files-found: error
+          retention-days: 14

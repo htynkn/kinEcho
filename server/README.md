@@ -24,7 +24,7 @@ cd server
 
 - 口令文件 `server/.env.local`（权限 600，**已在 `.gitignore` 里**）：本地调试再也不用每次 export；
   想换口令就改这个文件，想用环境变量就 `KINECHO_ADMIN_PASSWORD='...' ./run.sh --tls` 盖掉它
-- 服务端**没有任何默认口令**：随机生成的不算共享秘密，不会变成“全网都知道的 dev-token”
+- 服务端**没有任何默认口令**：随机生成的不算共享秘密，不会退化成“全网都一样的出厂口令”
 - 生产环境想强制“不给口令就不启动”：`KINECHO_NO_AUTOGEN=1 ./run.sh --tls`
 - 网页：`https://<IP>:8443`（第一次打开输管理员口令，登录状态保持 7 天）
 - 手机录音必须走 HTTPS（浏览器的硬性要求），`--tls` 会用 `tools/gen_cert.sh` 生成的证书
