@@ -9,6 +9,7 @@
 #include "lwip/sockets.h"
 
 #include "kinecho_config.h"
+#include "ke_config.h"
 #include "ke_web.h"
 
 #define TAG "KE-WEB"
@@ -16,7 +17,7 @@
 #define KE_WEB_PORT        80
 #define KE_WEB_TASK_STACK  4096
 #define KE_REQ_BUF         1024
-#define KE_BODY_BUF        512
+#define KE_BODY_BUF        4096   /* 要装得下 URL 编码后的根证书 PEM */
 
 /* ---------------------------------------------------------------- 状态 */
 
@@ -28,6 +29,11 @@ static beken_thread_t s_task = NULL;
  * 一个 volatile 标志 + 单向交接就够了（写的人先填数据再置标志）。 */
 static ke_form_t s_form;
 static volatile bool s_form_ready;
+
+/* 浏览器上传的根证书（可选）：单独放，不塞进 ke_form_t，
+ * 免得一个 3 KB 的结构体在任务栈上来回复制。 */
+static char s_ca_pem[KE_CA_MAX + 1];
+static volatile bool s_ca_ready;
 
 static volatile ke_setup_state_t s_state = KE_SETUP_IDLE;
 static char s_state_msg[96];
@@ -115,13 +121,17 @@ static const char s_page[] =
 "<label>Wi-Fi 密码<input name=pass type=password autocomplete=off placeholder='没有密码就留空'></label>"
 "<label>服务端地址<input name=url required autocapitalize=off autocomplete=off placeholder='http://192.168.1.10:8000'></label>"
 "<label>配对码<input name=code required autocapitalize=characters autocomplete=off placeholder='ABCD-EFGH'></label>"
+"<label>服务器根证书（可选，PEM）<input type=file id=cafile accept='.pem,.crt,text/plain'>"
+"<span style='display:block;margin-top:4px'>服务端用自建 CA（Caddy <code>tls internal</code>）就传根证书；"
+"用 Let's Encrypt 的话已经内置，不用传。</span></label>"
 "<button id=b>连接并配对</button>"
 "</form>"
 "<div class=st id=s>填好上面的四项，点按钮开始。</div>"
 "<p class=tip>配对码在手机网页「添加设备」里生成，10 分钟内有效、只能用一次。"
-"<br>服务端地址填 <code>http://服务器IP:8000</code>；<code>https</code> 要等固件支持 TLS。</p>"
+"<br>地址填 <code>https://你的域名</code>（推荐）或 <code>http://服务器IP:8000</code>。</p>"
 "<script>"
-"var f=document.getElementById('f'),s=document.getElementById('s'),b=document.getElementById('b');"
+"var f=document.getElementById('f'),s=document.getElementById('s'),b=document.getElementById('b'),"
+"ca=document.getElementById('cafile');"
 "function show(c,t){s.className='st '+c;s.textContent=t;}"
 "function poll(t0){fetch('/status',{cache:'no-store'}).then(function(r){return r.json();}).then(function(j){"
 "if(j.state==='ok'){show('ok','配对成功！盒子马上进入待机，拿起来就能用了。');b.disabled=false;}"
@@ -132,8 +142,12 @@ static const char s_page[] =
 "else{show('err','连不上盒子了，重新点一次。');b.disabled=false;}});}"
 "f.addEventListener('submit',function(e){e.preventDefault();b.disabled=true;"
 "show('','正在保存…');"
-"fetch('/save',{method:'POST',body:new URLSearchParams(new FormData(f))}).then(function(r){"
-"if(!r.ok)throw new Error('HTTP '+r.status);"
+"var fd=new FormData(f);"
+"var readCa=ca.files[0]?ca.files[0].text():Promise.resolve(null);"
+"readCa.then(function(txt){if(txt){if(txt.indexOf('BEGIN CERTIFICATE')<0){"
+"show('err','那个文件看起来不是 PEM 证书');b.disabled=false;return null;}fd.append('ca',txt);}"
+"return fetch('/save',{method:'POST',body:new URLSearchParams(fd)});}).then(function(r){"
+"if(!r)return;if(!r.ok)throw new Error('HTTP '+r.status);"
 "show('','正在连 Wi-Fi 并配对，最多等 25 秒…（Wi-Fi 可能会闪断一下）');poll(Date.now());"
 "}).catch(function(err){show('err','提交失败：'+err.message);b.disabled=false;});});"
 "</script></body></html>";
@@ -339,6 +353,19 @@ static void handle_client(int fd)
 		ok = ok && form_field(body, "code", f.code, sizeof(f.code)) && f.code[0];
 		form_field(body, "pass", f.pass, sizeof(f.pass));
 
+		/* 根证书是可选的：有就用它（私有 CA 模式），没有就用内置公网根 */
+		s_ca_ready = false;
+		s_ca_pem[0] = '\0';
+		if (form_field(body, "ca", s_ca_pem, sizeof(s_ca_pem)) && s_ca_pem[0]) {
+			if (!os_strstr(s_ca_pem, "-----BEGIN CERTIFICATE-----")) {
+				const char *msg = "上传的根证书不是 PEM（应该以 -----BEGIN CERTIFICATE----- 开头）";
+				send_response(fd, 400, "text/plain; charset=utf-8", msg,
+				              (int)os_strlen(msg), NULL);
+				return;
+			}
+			s_ca_ready = true;
+		}
+
 		if (!ok) {
 			const char *msg = "缺字段：Wi-Fi 名称 / 服务端地址 / 配对码 都必须填";
 			send_response(fd, 400, "text/plain; charset=utf-8", msg, (int)os_strlen(msg), NULL);
@@ -474,6 +501,15 @@ bool ke_web_take_form(ke_form_t *out)
 	os_memcpy(out, &s_form, sizeof(*out));
 	s_form_ready = false;
 	return true;
+}
+
+const char *ke_web_take_ca(void)
+{
+	if (!s_ca_ready) {
+		return NULL;
+	}
+	s_ca_ready = false;
+	return s_ca_pem;
 }
 
 void ke_web_set_state(ke_setup_state_t st, const char *msg)

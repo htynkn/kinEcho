@@ -31,7 +31,8 @@ static void cmd_help(void)
 	BK_LOGI(TAG, "  kinecho fallback <IP> | clear     DNS 失败时的兜底 IP\r\n");
 	BK_LOGI(TAG, "  kinecho wifi <ssid> <password>   Wi-Fi\r\n");
 	BK_LOGI(TAG, "  kinecho device <名字>             设备名（配对时上报）\r\n");
-	BK_LOGI(TAG, "  kinecho tls on|off               https（TLS 还没实现）\r\n");
+	BK_LOGI(TAG, "  kinecho tls on|off               https\r\n");
+	BK_LOGI(TAG, "  kinecho ca clear|<PEM>           服务器根证书（https 用）\r\n");
 	BK_LOGI(TAG, "  kinecho claim <配对码>            换设备令牌（家长网页上拿）\r\n");
 	BK_LOGI(TAG, "  kinecho reset                    清空配置，回落编译期默认值\r\n");
 }
@@ -134,8 +135,24 @@ static void cli_kinecho(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 		bool on = !os_strcmp(argv[2], "on");
 		ke_config_set_tls(on);
 		report_save(ke_config_save());
-		if (on) {
-			BK_LOGI(TAG, "警告：固件还没实现 TLS，置 on 之后所有请求都会直接失败\r\n");
+		BK_LOGI(TAG, "信任锚：%s\r\n", ke_config_ca_is_private() ? "私有根证书" : "内置公网根");
+		return;
+	}
+
+	if (!os_strcmp(sub, "ca")) {
+		if (argc < 3) {
+			BK_LOGI(TAG, "用法：kinecho ca clear   或   kinecho ca <PEM 文件的完整内容>\r\n");
+			BK_LOGI(TAG, "（串口一行太长的话，用配网页上传更省事）\r\n");
+			return;
+		}
+		if (!os_strcmp(argv[2], "clear")) {
+			ke_config_clear_ca();
+			return;
+		}
+		if (ke_config_set_ca(argv[2])) {
+			BK_LOGI(TAG, "根证书已保存\r\n");
+		} else {
+			BK_LOGI(TAG, "根证书保存失败：不是 PEM 或太长（上限 %d 字节）\r\n", KE_CA_MAX);
 		}
 		return;
 	}

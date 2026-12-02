@@ -180,5 +180,6 @@ kinecho.example.com {
 - **不做音频转码**：只接受 16 kHz 单声道 16 bit WAV（设备端和网页端自己就是这个格式）
 - **限速是进程内的**：单进程 uvicorn 够用；以后开多 worker 要把限速挪到反代
 - **设备密钥存在 flash**：拿到实物并把 flash 读出来的人可以冒充那台设备。防这个需要 OTP/eFuse 或 mTLS，属于后续加固
-- **固件侧**：已迁移到设备面协议（claim + per-device token + easyflash 配置 + 串口/配网页两种配网）。
-  还没做的是 **TLS**：配网和串口都只接受 `http://`，填 `https://` 会明确报错——见 `docs/protocol.md`
+- **固件侧**：已迁移到设备面协议（claim + per-device token + easyflash 配置 + 串口/配网页两种配网），
+  并支持 **https**：设备只 pin 你自己的根证书（或内置的 Let's Encrypt 根），
+  证书有效期不校验（设备没 RTC），见 `docs/protocol.md` §9

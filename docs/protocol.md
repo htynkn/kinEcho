@@ -314,7 +314,7 @@ sessions(token_hash, created_at, expires_at)
 | 没有电池电量提示 | 需要先标定 BAT_ADC 分压 | `P25/ADC1` 已有硬件，加 3.3 V 低电阈值即可接进灯效表 |
 | DMIC 开机后常开（FIFO 持续采样） | 换来电"按键即录"的最小延迟，且避开了反复 init/stop 的未知风险 | 实测待机电流后，可改成录音前 `bk_aud_dmic_start()`、录完 `stop()`（探针里没验证过重复 init，需上板确认） |
 | 网页 5 s 轮询 | 不引 WebSocket，服务端保持极小 | 同机部署时换 SSE |
-| 传输层仍是明文 HTTP | 局域网直连阶段先跑通闭环 | 上公网/自建 VPS 时：反代 TLS + 设备 pin 信任锚（见 `server/README.md` §7） |
+| 传输层默认明文，https 要配 | 局域网直连阶段先跑通闭环 | 填 `https://…` + 根证书即可（见 §9） |
 | 设备令牌是对称凭据 | 实现成本最低；设备只存 43 字符到 easyflash | 要抗 flash 被读时换 mTLS（服务端把设备证书 CN 映射成 device id，协议不用改） |
 
 ---
@@ -328,7 +328,9 @@ firmware/kinecho_check/ap/
 ├── ke_config.[ch]     ← 配置区：easyflash 存一份，带 magic/version/crc32，坏了回落默认值
 ├── ke_cli.[ch]        ← 串口命令 `kinecho show|host|wifi|device|tls|claim|reset`
 ├── ke_setup.[ch]      ← 配网模式：softap + 改配置 + 重连 + claim，失败整体回滚
-├── ke_web.[ch]        ← 迷你 HTTP 服务器（80 端口）+ 内联 HTML 配网页（3.4 KB）
+├── ke_web.[ch]        ← 迷你 HTTP 服务器（80 端口）+ 内联 HTML 配网页（3.8 KB）
+├── ke_tls.[ch]        ← mbedtls 客户端：pin 根证书、TLS 1.2、WANT_READ 切片
+├── ke_ca.c            ← 内置公网信任锚（Let's Encrypt ISRG Root X1 + X2）
 ├── ap_main.c          ← 按键/录音/上传/轮询/播放 的状态机（读这个就懂全流程）
 ├── ke_audio.[ch]      ← DMIC 录音、WAV 编解码、I2S 播放、提示音
 ├── ke_net.[ch]        ← Wi-Fi STA + 极简 HTTP 客户端（可中断，域名解析 + 兜底 IP）
@@ -375,3 +377,49 @@ server/
 6. 串口看日志：应出现 `已联网，IP=… 服务端=…`、`配对完成：设备 kinecho 已就绪`、`就绪：按住 KEY1 …`。
 7. 按住 KEY1 说一句 → 网页应出现"孩子"的留言（灯：录音时红常亮，松手后恢复待机灯效 → 提示音）。
 8. 网页按住说话 → 设备绿灯呼吸 + 提示音 → 拍 KEY2 播放。
+
+---
+
+## 9. TLS（设备 → 服务端）
+
+实现：`ap/ke_tls.c`，直接用 mbedtls。**不用** SDK 的 `bk_https` 封装，是因为那层在"这一拍没数据"
+时会打一条 `BK_LOGE`，而长轮询每 40 ms 醒一次看按键，一次 20 秒轮询会刷屏几百行错误日志。
+
+### 9.1 信任锚：pin CA，两种模式互斥
+
+| 模式 | 信任锚 | 什么时候用 |
+|---|---|---|
+| 公网 CA（默认） | 内置 ISRG Root X1 + X2（`ap/ke_ca.c`，指纹与系统 ca-certificates 包一致） | 有域名，反代自动签 Let's Encrypt |
+| 私有 CA | 配网页上传的根证书 PEM（easyflash key `keca`，≤3 KB） | 自建 VPS 用 Caddy `tls internal`，或纯局域网 |
+
+**互斥是有意的**：一旦上传了私有根，就**不再**信任公网根。否则攻击者拿一张任意公网证书
+就能把"只用私有 CA"的部署降级成"任意 CA 签发的证书都认"。
+
+### 9.2 协议栈约束（来自 SDK 的 mbedtls 配置）
+
+- **TLS 1.2**：`projects/app/ap/config/bk7258_ap/mbedtls_custom_config_file.h` 只开了 1.2
+- 密钥交换 ECDHE-RSA / ECDHE-ECDSA；对称 AES-GCM（**硬件加速** `MBEDTLS_GCM_ALT`）
+- 用本地 uvicorn + 自签证书实测协商到 `ECDHE-RSA-AES256-GCM-SHA384`，TLS 1.0 被拒
+
+### 9.3 已知取舍
+
+| 取舍 | 原因 | 影响 |
+|---|---|---|
+| **不校验证书有效期** | 设备没有 RTC，SDK 的 mbedtls 也没开 `MBEDTLS_HAVE_TIME` | 安全性完全靠"链能落到 pin 的根"；对私有 CA 合适，对公网 CA 意味着过期证书仍可用 |
+| 填 IP 时不发 SNI、不做域名匹配 | 局域网自建 CA 没法给 IP 签域名证书 | 此时只能靠 pinning；填域名（推荐）则正常校验证书域名 |
+| 每个请求一次握手（不复用会话） | 沿用了 `Connection: close` 的老设计 | ECDHE-P256 是纯软件算，握手是主要开销；公网部署建议把 inbox 的 `wait` 调到 20~30 s |
+| 只认单张 PEM | easyflash 单条记录容量有限 | 不支持 certificates bundle（公网根只内置了 LE 两张） |
+
+### 9.4 自建 CA 的部署步骤
+
+```bash
+# 1) 服务器：Caddy 用 internal CA（没有域名 / 不想依赖 ACME 时）
+#    Caddyfile 里写：tls internal
+
+# 2) 导出 Caddy 的根证书（容器内是 /data/caddy/pki/authorities/local/root.crt）
+
+# 3) 设备：两键 5 秒进配网 → 页面「服务器根证书」选这个 root.crt
+#    （或串口 kinecho ca <PEM>，或贴进 ke_local.h 的 KE_TLS_CA_PEM）
+
+# 4) 服务端地址填 https://kinecho.example.com
+```

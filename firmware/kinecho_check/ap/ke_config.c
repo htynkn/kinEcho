@@ -8,13 +8,22 @@
 #include "bk_ef.h"
 
 #include "kinecho_config.h"
+#include "ke_ca.h"
 #include "ke_config.h"
 
 #define TAG     "KE-CFG"
 #define CFG_KEY "kecfg"
+#define CA_KEY  "keca"
 
 static ke_cfg_t s_cfg;
 static bool s_loaded;
+
+/* 用户上传的根证书（PEM）。单独存一个 easyflash key，不放进主结构：
+ * 2 KB 的 PEM 会把配置 blob 的 CRC/迁移都变麻烦。 */
+static char s_ca[KE_CA_MAX + 1];
+static bool s_ca_private;
+
+static void ke_config_load_ca(void);   /* 定义在后面，init 里要用 */
 
 /* ---------------------------------------------------------------- 工具 */
 
@@ -93,6 +102,7 @@ void ke_config_init(void)
 		cfg_fill_defaults(&s_cfg);
 		KE_LOG("配置：easyflash 里没有记录，用编译期默认值\r\n");
 		ke_config_log();
+		ke_config_load_ca();
 		return;
 	}
 
@@ -121,6 +131,7 @@ void ke_config_init(void)
 	s_cfg = from_flash;
 	KE_LOG("配置：已从 easyflash 读取 %d 字节\r\n", n);
 	ke_config_log();
+	ke_config_load_ca();
 }
 
 const ke_cfg_t *ke_config(void)
@@ -173,6 +184,75 @@ void ke_config_restore(const ke_cfg_t *in)
 {
 	/* 只恢复内存副本，不碰 flash：调用方确认好用之后才 save */
 	s_cfg = *in;
+}
+
+/* ---------------------------------------------------------------- 信任锚 */
+
+/* 只在 init 里调：读用户上传过的根证书 */
+static void ke_config_load_ca(void)
+{
+	os_memset(s_ca, 0, sizeof(s_ca));
+	s_ca_private = false;
+
+	int n = bk_get_env_enhance(CA_KEY, s_ca, sizeof(s_ca) - 1);
+	if (n <= 0) {
+		KE_LOG("信任锚：没有上传过根证书，用内置公网根\r\n");
+		return;
+	}
+	s_ca[n < KE_CA_MAX ? n : KE_CA_MAX] = '\0';
+
+	/* 只认开头的 PEM 头，防止有人把任意二进制写进这个 key */
+	if (!os_strstr(s_ca, "-----BEGIN CERTIFICATE-----")) {
+		KE_LOG("信任锚：flash 里的内容不是 PEM，忽略\r\n");
+		os_memset(s_ca, 0, sizeof(s_ca));
+		return;
+	}
+	s_ca_private = true;
+	KE_LOG("信任锚：使用 flash 里的私有根证书（%d 字节）\r\n", n);
+}
+
+const char *ke_config_ca(void)
+{
+	if (s_ca_private && s_ca[0]) {
+		return s_ca;
+	}
+	if (KE_TLS_CA_PEM[0]) {
+		return KE_TLS_CA_PEM;      /* ke_local.h 里写死的私有根 */
+	}
+	return ke_ca_public_pem;       /* 内置公网根 */
+}
+
+bool ke_config_ca_is_private(void)
+{
+	return (s_ca_private && s_ca[0]) || KE_TLS_CA_PEM[0];
+}
+
+bool ke_config_set_ca(const char *pem)
+{
+	if (!pem || !os_strstr(pem, "-----BEGIN CERTIFICATE-----")) {
+		return false;
+	}
+	int len = os_strlen(pem);
+	if (len <= 0 || len > KE_CA_MAX) {
+		KE_LOG("根证书太长（%d > %d 字节）\r\n", len, KE_CA_MAX);
+		return false;
+	}
+	if (bk_set_env_enhance(CA_KEY, pem, len + 1) != EF_NO_ERR) {
+		KE_LOG("根证书写 flash 失败\r\n");
+		return false;
+	}
+	os_memcpy(s_ca, pem, len + 1);
+	s_ca_private = true;
+	KE_LOG("已保存根证书（%d 字节），之后只用它验证服务器\r\n", len);
+	return true;
+}
+
+void ke_config_clear_ca(void)
+{
+	bk_set_env(CA_KEY, NULL);
+	os_memset(s_ca, 0, sizeof(s_ca));
+	s_ca_private = false;
+	KE_LOG("已清除私有根证书，回到内置公网根\r\n");
 }
 
 /* ---------------------------------------------------------------- setter */

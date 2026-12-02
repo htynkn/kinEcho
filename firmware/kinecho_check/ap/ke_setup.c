@@ -133,24 +133,28 @@ static bool parse_url(const char *url, bool *tls, char *host, int cap, int *port
 
 /* ---------------------------------------------------------------- 应用 */
 
-static int apply_form(const ke_form_t *f, char *err, int cap)
+static int apply_form(const ke_form_t *f, const char *ca_pem, char *err, int cap)
 {
 	bool tls = false;
 	char host[KE_CFG_HOST_LEN];
 	int port = 0;
 
 	if (!parse_url(f->url, &tls, host, sizeof(host), &port)) {
-		os_snprintf(err, cap, "服务端地址格式不对，应该像 http://192.168.1.10:8000");
-		return -1;
-	}
-	if (tls) {
-		/* 直说，别让用户以为是密码错了或网络问题 */
-		os_snprintf(err, cap, "https 要等固件支持 TLS；这一版请先填 http://");
+		os_snprintf(err, cap, "服务端地址格式不对，应该像 https://你的域名 或 http://192.168.1.10:8000");
 		return -1;
 	}
 	if (!f->ssid[0]) {
 		os_snprintf(err, cap, "Wi-Fi 名称不能为空");
 		return -1;
+	}
+
+	/* 根证书要先落盘：紧接着的 TLS 握手就要用它。
+	 * 上传了就是"私有 CA 模式"，之后不再信任公网根。 */
+	if (ca_pem) {
+		if (!ke_config_set_ca(ca_pem)) {
+			os_snprintf(err, cap, "根证书保存失败（不是 PEM 或太长）");
+			return -1;
+		}
 	}
 
 	/* 先备份：任何一步失败都整体回滚，不留半套配置 */
@@ -159,7 +163,7 @@ static int apply_form(const ke_form_t *f, char *err, int cap)
 
 	ke_config_set_wifi(f->ssid, f->pass);
 	ke_config_set_host(host, port);
-	ke_config_set_tls(false);
+	ke_config_set_tls(tls);
 
 	ke_net_wifi_reconfigure();
 	ke_web_set_state(KE_SETUP_CONNECTING, "正在连接 Wi-Fi…");
@@ -215,8 +219,9 @@ int ke_setup_run(void)
 			 * 浏览器那条连接很可能断掉，所以 /save 的响应必须已经写完。 */
 			rtos_delay_milliseconds(KE_SETUP_APPLY_GRACE);
 
+			const char *ca_pem = ke_web_take_ca();
 			char err[96];
-			if (apply_form(&form, err, sizeof(err)) == 0) {
+			if (apply_form(&form, ca_pem, err, sizeof(err)) == 0) {
 				KE_LOG("配对成功，8 秒后退出配网模式\r\n");
 				ke_web_set_state(KE_SETUP_OK, "配对成功");
 				ke_audio_beep(KE_BEEP_OK);

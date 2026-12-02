@@ -82,5 +82,20 @@ void ke_config_restore(const ke_cfg_t *in);
 /* token 非空 = 已经配对过 */
 bool ke_config_claimed(void);
 
+/*
+ * TLS 信任锚
+ * ----------------------------------------------------------------
+ * 优先级：用户上传的根证书（easyflash）> KE_TLS_CA_PEM（ke_local.h）>
+ *         内置公网根（ke_ca.c，Let's Encrypt X1+X2）。
+ * 一旦是“私有”，就**不会**再回落到公网根（防降级）。
+ */
+#define KE_CA_MAX 3072
+const char *ke_config_ca(void);
+bool ke_config_ca_is_private(void);
+
+/* 存/清根证书（PEM，立即写 easyflash）；非法或太长返回 false */
+bool ke_config_set_ca(const char *pem);
+void ke_config_clear_ca(void);
+
 /* 往串口打一行完整配置（令牌只打前 6 位） */
 void ke_config_log(void);

@@ -51,6 +51,12 @@
 #define KE_DEVICE_ID          "kinecho"
 #endif
 
+/* TLS 信任锚（可选）：填一坨 PEM 就是"只用这张根证书验证服务器"（自建 CA）。
+ * 留空 = 用内置的 Let's Encrypt 根（ke_ca.c）。配网页上传的根证书优先级更高。 */
+#ifndef KE_TLS_CA_PEM
+#define KE_TLS_CA_PEM         ""
+#endif
+
 /* ---------------------------------------------------------------- 引脚 */
 /* 见 firmware/README.md 第 3 节的实测引脚表 */
 #define KE_PIN_KEY1           GPIO_3    /* 按住说话（左键） */

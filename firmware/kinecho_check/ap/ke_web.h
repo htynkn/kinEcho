@@ -45,5 +45,12 @@ void ke_web_stop(void);
 /* ke_setup 循环里调用：有浏览器提交的表单就取走并返回 true */
 bool ke_web_take_form(ke_form_t *out);
 
+/*
+ * 取走浏览器上传的根证书 PEM；没有就返回 NULL。
+ * 返回的指针指向内部静态缓冲，下次提交表单前一直有效 —— 不复制是因为
+ * PEM 有 1~2 KB，而这个任务只有 4 KB 栈。
+ */
+const char *ke_web_take_ca(void);
+
 /* ke_setup 回报进度，页面轮询时读到 */
 void ke_web_set_state(ke_setup_state_t st, const char *msg);
