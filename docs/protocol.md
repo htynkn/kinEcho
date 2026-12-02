@@ -13,7 +13,8 @@
 | 只有 1 颗灯，红/绿/琥珀 | 每种状态必须用不同的**颜色×节奏**组合，不能只靠颜色 |
 | BK7258 是双核 SMP（AP 跑应用 + lwip，CP 跑 Wi-Fi/BT 控制器） | 网络、音频都在 AP 侧写；DHCP 实际在 CP 完成，AP 拿到 IP 后按静态 IP 配置网卡 |
 | 断网也要能用 | 录音先落 PSRAM 再上传；上传失败只提示，不丢录音（见 §6.3） |
-| 语音只走自己家的服务器 | 纯 HTTP（局域网），无第三方 SDK；`http://<内网IP>/api/v1/...` |
+| 语音只走自己家的服务器 | 无第三方 SDK；局域网直连 `http://<内网IP>/api/v1/...`，上公网走反代 TLS |
+| 要能放到公网自建 VPS | 家长面用会话 cookie、设备面用可吊销的 per-device token；凭据不能进 URL（见 §3） |
 | 单条留言 10~30 秒 | 32 kHz 采集、16 kHz 存储，20 秒缓冲 = 1.25 MB PSRAM |
 
 **音频格式统一为：WAV / PCM / 16 kHz / 单声道 / 16 bit / 小端。**
@@ -31,7 +32,7 @@
   ├─ 设备：红灯常亮；DMIC 32 kHz 采样进 PSRAM（最长 20 s）
 孩子松手
   ├─ 设备：2:1 抽取到 16 kHz + 去直流 + 自适应增益（峰值约 70%）
-  ├─ 设备：套 44 字节 WAV 头 → POST /api/v1/messages?direction=up&device=kinecho
+  ├─ 设备：套 44 字节 WAV 头 → POST /api/v1/device/kinecho/messages
   ├─ 服务端：校验 RIFF/WAVE、解析时长 → 落盘 data/kinecho/<id>.wav + 入库 → 201
   └─ 设备：上传中不改灯 → 成功提示音（两声上行）→ 绿呼吸（如果还有没听的）
 手机网页（5 秒轮询或切回前台）
@@ -44,13 +45,13 @@
 父母在网页按住"按住说话"（16 kHz WAV，最长 30 s）
   ├─ POST /api/v1/messages?direction=down
   └─ 服务端：入库，pending_to_device + 1
-设备（长轮询 /inbox?wait=20 正挂着）
+设备（长轮询 /device/kinecho/inbox?wait=20 正挂着）
   ├─ 服务端最多 250 ms 内返回新消息
   ├─ 设备：绿呼吸 + 新消息提示音
   ├─ 设备：立刻预取该条 WAV 到 PSRAM（打印"已下载 #N"）
 孩子拍 KEY2
   ├─ 设备：绿灯常亮 → I2S 播放（去直流 + 增益到 85% 满量程）
-  ├─ 播完 → POST /api/v1/messages/<id>/played → 服务端标"已播"
+  ├─ 播完 → POST /api/v1/device/kinecho/messages/<id>/played → 服务端标"已播"
   └─ 队列里还有就接着等下一次拍击
 ```
 
@@ -58,42 +59,77 @@
 
 ## 3. 接口约定
 
-- 基址：`http://<家庭服务器 IP>:8000`
-- 鉴权（三选一）：
-  `Authorization: Bearer <token>`、`X-KinEcho-Token: <token>`、`?token=<token>`
+- 基址：`https://<域名>`（自建 VPS 走反代）或 `http://<内网IP>:8000`（纯局域网）
+- **两个认证面，凭据互不通用**：
+
+| 面 | 凭据 | 怎么带 |
+|---|---|---|
+| 家长（人） | 管理员口令换来的会话 cookie | 浏览器自动带 `kinecho_sess`，`HttpOnly; Secure; SameSite=Lax` |
+| 设备（机器） | 配对码 claim 下发的 per-device token | `X-KinEcho-Token: <token>` 或 `Authorization: Bearer <token>` |
+
+- URL 里**不再接受** `?token=`：凭据不能进访问日志、浏览器历史和 Referer
 - 所有请求 `Connection: close`（设备端 HTTP 客户端刻意不做 keep-alive）
 - 设备名（`device`）只允许 `[A-Za-z0-9_-]{1,64}`，默认 `kinecho`
 
-### 3.1 上传留言
+### 3.0 配对（设备第一次上线）
 
 ```http
-POST /api/v1/messages?direction=up&device=kinecho
+POST /api/v1/devices/pair_code          ← 家长面（cookie）
+→ 200 {"ok":true,"code":"ABCD-EFGH","expires_at":1764312345678,"ttl_s":600}
+
+POST /api/v1/devices/claim              ← 免认证，但是全链路唯一的写入口
+Content-Type: application/json
+{"code":"ABCD-EFGH","device":"kinecho","info":"客厅"}
+→ 201 {"ok":true,"device":"kinecho","token":"<43 字符>","server_time":...}
+```
+
+- 配对码 8 位 Base32（去掉 0/O/1/I，40 bit）、10 分钟 TTL、**一次性**、大小写和连字符都不敏感
+- 失败一律 `401 invalid_code`，不区分"不存在/过期/已用过"，避免变成探测接口
+- 限速：单 IP 3 次/小时、全局 30 次/小时 → `429`
+- 设备把 `token` 写进配置区（easyflash），之后所有请求都带它
+- 同一个 `device` 重复 claim 会换新令牌（家长自己发起的重新配对）；网页上「移除设备」= 令牌置空，设备下次请求即 `401`
+
+### 3.1 上传留言
+
+**上行（孩子说的话）走设备面，路径里的设备名自带归属，不用再传 `device` 参数：**
+
+```http
+POST /api/v1/device/kinecho/messages
+X-KinEcho-Token: <设备令牌>
 Content-Type: audio/wav
 Content-Length: 64044
 
 <RIFF....WAVEfmt ...data ....>   ← 裸 WAV 字节
 ```
 
-| direction | 谁发的 | 谁会取走 |
-|---|---|---|
-| `up` | 设备（孩子） | 手机网页 |
-| `down` | 手机网页（父母） | 设备长轮询 |
-
-成功 `201`：
-
 ```json
-{"ok":true,"message":{"id":12,"device":"kinecho","direction":"down","mime":"audio/wav",
+{"ok":true,"message":{"id":12,"device":"kinecho","direction":"up","mime":"audio/wav",
  "size":32044,"duration_ms":1000,"sample_rate":16000,"channels":1,
- "created_at":1764312345678,"played_at":null,"audio_url":"/api/v1/messages/12/audio"}}
+ "created_at":1764312345678,"played_at":null,
+ "audio_url":"/api/v1/device/kinecho/messages/12/audio"}}
 ```
 
-错误：`400` 空请求体 / 设备名非法，`413` 超过 2 MB，`415` 不是合法 WAV，`401` 口令不对。
+**下行（父母说的话）只能走家长面**，网页不能扮成孩子：
+
+```http
+POST /api/v1/messages?direction=down      ← 会话 cookie
+Content-Type: audio/wav
+```
+
+| direction | 谁发的 | 认证 | 谁会取走 |
+|---|---|---|---|
+| `up` | 设备（孩子） | 设备令牌 | 手机网页 |
+| `down` | 手机网页（父母） | 会话 cookie | 设备长轮询 |
+
+错误：`400` 空请求体 / 设备名非法 / 网页发 `direction=up`，`401` 令牌无效（已被吊销），
+`403` 令牌与路径里的设备不匹配，`413` 超过 2 MB，`415` 不是合法 WAV。
 **上传失败设备端只提示不重发**（录音仍在 PSRAM 里，可当场再按一次 KEY1 重录）。
 
 ### 3.2 设备长轮询
 
 ```http
 GET /api/v1/device/kinecho/inbox?wait=20&after=11
+X-KinEcho-Token: <设备令牌>
 ```
 
 ```json
@@ -101,24 +137,38 @@ GET /api/v1/device/kinecho/inbox?wait=20&after=11
  "messages":[{"id":12,"device":"kinecho","direction":"down","mime":"audio/wav",
               "size":32044,"duration_ms":1000,"sample_rate":16000,"channels":1,
               "created_at":1764312345678,"played_at":null,
-              "audio_url":"/api/v1/messages/12/audio"}],
+              "audio_url":"/api/v1/device/kinecho/messages/12/audio"}],
  "cursor":12,"wait_ms":734,"server_time":1764312346123}
 ```
 
 - `wait`：最多挂起秒数（服务端上限 30），没有新消息就返回空数组，设备立刻再发一次。
 - `after`：设备已见过的最大 id，避免重复下发。
 - 服务端筛选条件：`direction='down' AND played_at IS NULL AND deleted_at IS NULL AND id > after`。
+- **同一设备最多 2 个并发长轮询**，第 3 个直接 `429`：令牌被偷时不能靠开满天长轮询耗尽 worker。
 - 设备每 40 ms 检查一次按键：**按住 KEY1 会主动中断长轮询**，所以"想说话时按一下就录"不会被 20 秒等待卡住。
-- 预取：设备拿到新消息后立刻 `GET /api/v1/messages/12/audio` 把 WAV 拉到 PSRAM，这样拍 KEY2 时几乎零延迟。
+- 预取：设备拿到新消息后立刻 `GET /api/v1/device/kinecho/messages/12/audio` 把 WAV 拉到 PSRAM，这样拍 KEY2 时几乎零延迟。
 
 ### 3.3 下载与回执
 
+设备面（令牌）：
+
 ```http
-GET  /api/v1/messages/12/audio        → 200 audio/wav（支持 Range，浏览器 <audio> 可直接播）
-POST /api/v1/messages/12/played       → 200 {"ok":true,...}，服务端写 played_at
-DELETE /api/v1/messages/12            → 200 {"ok":true,"id":12}（软删除 + 删文件）
-DELETE /api/v1/messages?device=kinecho  → 一键清空
-GET  /api/v1/status                   → 设备在线（90 s 内有轮询）、待播/待听条数、占用字节
+GET  /api/v1/device/kinecho/messages/12/audio  → 200 audio/wav
+POST /api/v1/device/kinecho/messages/12/played → 200 {"ok":true,...}（幂等）
+POST /api/v1/device/kinecho/heartbeat          → 200 {"ok":true,"status":{...}}
+```
+
+家长面（会话 cookie）：
+
+```http
+GET    /api/v1/messages/12/audio    → 200 audio/wav（支持 Range，<audio> 直接播，URL 里不带令牌）
+POST   /api/v1/messages/12/played   → 200 {"ok":true,...}，服务端写 played_at
+DELETE /api/v1/messages/12          → 200 {"ok":true,"id":12}（软删除 + 删文件）
+DELETE /api/v1/messages?device=kinecho → 一键清空
+GET    /api/v1/status               → 设备在线（90 s 内有轮询）、待播/待听条数、占用字节
+POST   /api/v1/devices/pair_code    → 一次性配对码
+GET    /api/v1/devices              → 设备列表 + 在线状态
+DELETE /api/v1/devices/kinecho      → 吊销设备令牌（设备下次请求 401，不用重烧固件）
 ```
 
 ### 3.4 服务端数据模型
@@ -126,11 +176,16 @@ GET  /api/v1/status                   → 设备在线（90 s 内有轮询）、
 ```sql
 messages(id, device, direction, mime, size, duration_ms, sample_rate, channels,
          file, created_at, played_at, deleted_at)
-devices(id, last_seen, last_poll, info)
+devices(id, token_sha256, created_at, last_seen, last_poll, info)
+pair_codes(code_hash, created_at, expires_at, used_at)
+sessions(token_hash, created_at, expires_at)
 ```
 
-时间戳统一 UTC 毫秒；删除是软删除（`deleted_at`）并同时删掉 WAV 文件；
-音频文件路径 `data/<device>/<id>.wav`。
+- 设备令牌和会话令牌**都只存 sha256**，库被拖走不等于设备/账号被接管。
+- 配对码存 sha256，一次性：`UPDATE ... WHERE used_at IS NULL AND expires_at > now` 原子消费。
+- 时间戳统一 UTC 毫秒；删除是软删除（`deleted_at`）并同时删掉 WAV 文件。
+- 另有留存策略：默认 7 天后**硬删除**（`KINECHO_RETENTION_DAYS`，`0` 关闭）。
+- 音频文件路径 `data/<device>/<id>.wav`。
 
 ---
 
@@ -227,6 +282,8 @@ devices(id, last_seen, last_poll, info)
 | 没有电池电量提示 | 需要先标定 BAT_ADC 分压 | `P25/ADC1` 已有硬件，加 3.3 V 低电阈值即可接进灯效表 |
 | DMIC 开机后常开（FIFO 持续采样） | 换来电"按键即录"的最小延迟，且避开了反复 init/stop 的未知风险 | 实测待机电流后，可改成录音前 `bk_aud_dmic_start()`、录完 `stop()`（探针里没验证过重复 init，需上板确认） |
 | 网页 5 s 轮询 | 不引 WebSocket，服务端保持极小 | 同机部署时换 SSE |
+| 传输层仍是明文 HTTP | 局域网直连阶段先跑通闭环 | 上公网/自建 VPS 时：反代 TLS + 设备 pin 信任锚（见 `server/README.md` §7） |
+| 设备令牌是对称凭据 | 实现成本最低；设备只存 43 字符到 easyflash | 要抗 flash 被读时换 mTLS（服务端把设备证书 CN 映射成 device id，协议不用改） |
 
 ---
 
@@ -244,16 +301,27 @@ firmware/kinecho_check/ap/
 └── ke_wifi_shim.c     ← 补 AP 侧 lwip 引用的两个 CP-only 符号
 
 server/
-├── app.py / store.py  ← FastAPI + SQLite（见 server/README.md）
-├── static/            ← 手机网页（按住说话 / 列表 / 播放 / 删除）
-└── tools/             ← sim_device.py（电脑模拟设备）、gen_cert.sh（HTTPS 证书）
+├── app.py              ← FastAPI：两个认证面 + 全部接口
+├── auth.py             ← scrypt 口令派生 / 令牌 / 配对码 / 限速（只用标准库）
+├── store.py            ← SQLite 表结构 + WAV 头解析
+├── genpass.py          ← 生成管理员口令
+├── static/             ← 手机网页（密码登录 / 按住说话 / 列表 / 播放 / 删除）
+└── tools/              ← sim_device.py（电脑模拟设备）、gen_cert.sh（HTTPS 证书）
 ```
 
 ## 8. 烧板联调顺序
 
-1. 电脑上 `server/run.sh`，浏览器 `http://localhost:8000` 确认能录能放（localhost 不需要 HTTPS）。
-2. `python3 server/tools/sim_device.py listen`，网页说一句 → 终端应打印"收到 #N … 回报已播"。
-3. 改 `firmware/kinecho_check/ap/kinecho_config.h` 里的 `KE_SERVER_HOST`（本机局域网 IP）与 `KE_TOKEN`。
-4. `firmware/tools/build.sh flash`，串口看日志：应出现 `连接 Wi-Fi "315home"`、`已联网，IP=…`、`就绪`。
-5. 按住 KEY1 说一句 → 网页应出现"孩子"的留言（灯：录音时红常亮，松手后恢复待机灯效 → 提示音）。
-6. 网页按住说话 → 设备绿灯呼吸 + 提示音 → 拍 KEY2 播放。
+> 阶段说明：服务端已经换成**两个认证面**（家长会话 cookie / 设备 per-device token），
+> 固件侧 `ke_net.c` 还是上一版的"编译期共享口令 + 人机共用路径"。下面前 3 步不需要硬件，
+> 第 4 步开始需要先把固件改到新协议（`/api/v1/device/<dev>/*` + claim 后的令牌）。
+
+1. 生成口令并起服务：`cd server && .venv/bin/python genpass.py`，
+   然后 `KINECHO_ADMIN_PASSWORD='...' ./run.sh`；浏览器 `http://localhost:8000` 登录、确认能录能放。
+2. 配一台模拟设备：`tools/sim_device.py pair-code` 拿码 → `claim --code ...` → `listen`，
+   网页说一句 → 终端应打印"收到 #N … 回报已播"。
+3. 验证吊销：网页或 `tools/sim_device.py revoke` → `listen` 应立刻 401。
+4. 改 `firmware/kinecho_check/ap/kinecho_config.h` 里的 `KE_SERVER_HOST`（域名或内网 IP），
+   `KE_TOKEN` 换成 claim 得到的那串（正式做法是写进 easyflash 配置区）。
+5. `firmware/tools/build.sh flash`，串口看日志：应出现 `连接 Wi-Fi "315home"`、`已联网，IP=…`、`就绪`。
+6. 按住 KEY1 说一句 → 网页应出现"孩子"的留言（灯：录音时红常亮，松手后恢复待机灯效 → 提示音）。
+7. 网页按住说话 → 设备绿灯呼吸 + 提示音 → 拍 KEY2 播放。

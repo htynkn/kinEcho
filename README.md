@@ -93,7 +93,7 @@
 | `firmware/` | 设备端固件（基于博通 Armino AVDK SDK / FreeRTOS），含录音、上传、播放状态机 |
 | `hardware/` | 原理图与 PCB 设计（立创 EDA 工程文件、BOM、焊接注意事项） |
 | `enclosure/` | 3D 外壳模型（STEP / STL / 装配图；板下喇叭仓 + 18650 电池仓、两颗灯导光孔、亚克力面板 `Panel.dxf` 与下单说明 `PANEL.md`） |
-| `server/` | 服务端（FastAPI + SQLite：HTTP API、WAV 存储、手机 H5 收听/说话页面） |
+| `server/` | 服务端（FastAPI + SQLite：家长面会话认证 + 设备面 per-device token、WAV 存储、手机 H5 收听/说话页面） |
 | `docs/` | 功能设计与设备/服务端协议（`docs/protocol.md`） |
 
 ## 硬件架构概览

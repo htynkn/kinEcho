@@ -20,7 +20,7 @@
 #define KE_WIFI_PASSWORD  "sdxsdxsdxsdx"
 #define KE_SERVER_HOST    "192.168.31.48"   // 跑 server/ 那台机器
 #define KE_SERVER_PORT    8000
-#define KE_TOKEN          "dev-token"        // 与服务端 KINECHO_TOKEN 一致
+#define KE_TOKEN          "<claim 得到的令牌>"     // 服务端已改成 per-device token，见 docs/protocol.md §3.0
 #define KE_DEVICE_ID      "kinecho"          // 与服务端 KINECHO_DEVICE_ID 一致
 ```
 

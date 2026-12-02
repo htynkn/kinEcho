@@ -3,7 +3,10 @@
  * 只在浏览器里做三件事：
  *   1. 录音 -> 16 kHz 单声道 16 bit WAV（设备端只认这种，且自己不用转码）
  *   2. 列表轮询（5 秒一次），展示上行（孩子）和下行（父母）留言
- *   3. 播放（<audio> 走 ?token= 鉴权）并把已听状态回报服务端
+ *   3. 播放（<audio> 靠同源 cookie 鉴权，URL 里不带任何凭据）并回报已听
+ *
+ * 鉴权：输入管理员密码 -> POST /api/v1/session -> 服务端下发 HttpOnly cookie。
+ * 密码本身不进 localStorage，也不拼进任何 URL（那样会落到访问日志里）。
  */
 (() => {
   'use strict';
@@ -24,34 +27,35 @@
     recLabel: $('rec-label'),
     recTimer: $('rec-timer'),
     tip: $('composer-tip'),
+    logout: $('logout-btn'),
     login: $('login'),
     loginForm: $('login-form'),
-    tokenInput: $('token-input'),
+    passwordInput: $('password-input'),
     loginError: $('login-error'),
+    pairBtn: $('pair-btn'),
+    pair: $('pair'),
+    pairCode: $('pair-code'),
+    pairClose: $('pair-close'),
+    pairError: $('pair-error'),
+    deviceList: $('device-list'),
   };
 
   const state = {
-    token: localStorage.getItem('kinecho.token') || new URLSearchParams(location.search).get('token') || '',
+    authed: false,
     messages: [],
     polling: null,
     recording: false,
     uploads: 0,
   };
 
-  if (state.token) localStorage.setItem('kinecho.token', state.token);
-
   // ------------------------------------------------------------------ 网络
 
-  function authHeaders(extra) {
-    return Object.assign({ Authorization: `Bearer ${state.token}` }, extra || {});
-  }
-
   async function api(path, opts = {}) {
-    const res = await fetch(path, Object.assign({}, opts, {
-      headers: authHeaders(opts.headers || {}),
+    const res = await fetch(path, Object.assign({ credentials: 'same-origin' }, opts, {
+      headers: opts.headers || {},
     }));
     if (res.status === 401) {
-      showLogin();
+      setAuthed(false);
       throw new Error('unauthorized');
     }
     if (!res.ok) {
@@ -65,20 +69,109 @@
     return res.status === 204 ? null : res.json();
   }
 
-  function showLogin() {
-    el.login.hidden = false;
-    setTimeout(() => el.tokenInput.focus(), 50);
+  function setAuthed(authed) {
+    state.authed = authed;
+    el.logout.hidden = !authed;
+    if (!authed) {
+      el.login.hidden = false;
+      setTimeout(() => el.passwordInput.focus(), 50);
+    } else {
+      el.login.hidden = true;
+      el.loginError.textContent = '';
+    }
   }
 
-  el.loginForm.addEventListener('submit', (ev) => {
+  el.loginForm.addEventListener('submit', async (ev) => {
     ev.preventDefault();
-    const value = el.tokenInput.value.trim();
-    if (!value) return;
-    state.token = value;
-    localStorage.setItem('kinecho.token', value);
-    el.login.hidden = true;
+    const password = el.passwordInput.value;
+    if (!password) return;
     el.loginError.textContent = '';
-    refresh();
+    try {
+      await api('/api/v1/session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password }),
+      });
+      el.passwordInput.value = '';
+      setAuthed(true);
+      refresh();
+    } catch (err) {
+      el.loginError.textContent = err.message === 'unauthorized' ? '密码不对' : err.message;
+    }
+  });
+
+  el.logout.addEventListener('click', async () => {
+    try { await api('/api/v1/session', { method: 'DELETE' }); } catch (_) { /* 忽略 */ }
+    state.messages = [];
+    render();
+    el.status.textContent = '';
+    setAuthed(false);
+  });
+
+  // -------------------------------------------------------------- 设备管理
+
+  async function openPairSheet() {
+    el.pairError.textContent = '';
+    el.pair.hidden = false;
+    await refreshDevices();
+  }
+
+  async function refreshDevices() {
+    try {
+      const [pair, devices] = await Promise.all([
+        api('/api/v1/devices/pair_code', { method: 'POST' }),
+        api('/api/v1/devices'),
+      ]);
+      el.pairCode.textContent = pair.code;
+      renderDevices(devices.devices || [], pair.expires_at);
+    } catch (err) {
+      el.pairError.textContent = `拿配对码失败：${err.message}`;
+      el.pairCode.textContent = '····-····';
+      renderDevices([], 0);
+    }
+  }
+
+  function renderDevices(devices, expiresAt) {
+    el.deviceList.innerHTML = '';
+    if (!devices.length) {
+      const li = document.createElement('li');
+      li.innerHTML = '<span class="dev-meta">还没有设备配对过</span>';
+      el.deviceList.appendChild(li);
+      return;
+    }
+    for (const dev of devices) {
+      const li = document.createElement('li');
+      const seen = dev.last_seen ? fmtTime(dev.last_seen) : '从未上线';
+      li.innerHTML = `
+        <span>
+          <b>${dev.device}</b>
+          <span class="dev-meta">${dev.online ? '在线' : '离线'} · 最后一次 ${seen}</span>
+        </span>
+        <button class="revoke" type="button">移除</button>`;
+      li.querySelector('.revoke').addEventListener('click', () => revokeDevice(dev.device));
+      el.deviceList.appendChild(li);
+    }
+    if (expiresAt) {
+      const li = document.createElement('li');
+      li.innerHTML = '<span class="dev-meta">配对码过期后就作废，关闭窗口不会自动刷新</span>';
+      el.deviceList.appendChild(li);
+    }
+  }
+
+  async function revokeDevice(name) {
+    if (!confirm(`移除设备「${name}」？它下次联网就会失效，需要重新配对。`)) return;
+    try {
+      await api(`/api/v1/devices/${encodeURIComponent(name)}`, { method: 'DELETE' });
+      await refreshDevices();
+    } catch (err) {
+      el.pairError.textContent = `移除失败：${err.message}`;
+    }
+  }
+
+  el.pairBtn.addEventListener('click', openPairSheet);
+  el.pairClose.addEventListener('click', () => { el.pair.hidden = true; });
+  el.pair.addEventListener('click', (ev) => {
+    if (ev.target === el.pair) el.pair.hidden = true;
   });
 
   // ------------------------------------------------------------------ 列表
@@ -149,7 +242,7 @@
   }
 
   async function refresh() {
-    if (!state.token) { showLogin(); return; }
+    if (!state.authed) return;
     try {
       const [list, status] = await Promise.all([
         api('/api/v1/messages?limit=100'),
@@ -196,7 +289,7 @@
     playingId = msg.id;
     li.classList.add('playing');
     li.querySelector('.play').textContent = '⏸';
-    player.src = `${msg.audio_url}?token=${encodeURIComponent(state.token)}`;
+    player.src = msg.audio_url;
     try {
       await player.play();
     } catch (err) {
@@ -459,7 +552,14 @@
 
   // ------------------------------------------------------------------ 启动
 
-  if (!state.token) showLogin();
-  refresh();
-  schedulePoll();
+  (async function boot() {
+    try {
+      const info = await api('/api/v1/session');
+      setAuthed(!!info.authenticated);
+    } catch (_) {
+      setAuthed(false);
+    }
+    if (state.authed) refresh();
+    schedulePoll();
+  })();
 })();

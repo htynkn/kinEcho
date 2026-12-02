@@ -15,8 +15,10 @@
  * 否则换了地址设备就连不上（设备没有屏幕，不方便现场改）。 */
 #define KE_SERVER_HOST        "192.168.31.48"
 #define KE_SERVER_PORT        8000
-/* 与服务端 KINECHO_TOKEN 一致 */
-#define KE_TOKEN              "dev-token"
+/* 设备令牌：服务端已经改成"配对码 claim -> per-device token"（见 docs/protocol.md §3.0）。
+ * 这里暂时还是编译期写死（固件侧迁移还没做）；正式做法是配网后写进 easyflash 配置区。
+ * 服务端不再接受旧的全局共享口令。 */
+#define KE_TOKEN              "<claim 得到的令牌>"
 /* 设备名，服务端 KINECHO_DEVICE_ID 一致 */
 #define KE_DEVICE_ID          "kinecho"
 

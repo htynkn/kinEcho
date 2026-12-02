@@ -1,15 +1,17 @@
 #!/usr/bin/env bash
 # 起 KinEcho 服务端。
 #
-#   ./run.sh                  # 只开 HTTP :8000（设备用这个；本机 localhost 调试也能录音）
-#   ./run.sh --tls            # 同时开 HTTP :8000 + HTTPS :8443
-#                             #   设备 → http://<IP>:8000（不需要证书）
-#                             #   手机 → https://<IP>:8443（浏览器才给麦克风权限）
+#   KINECHO_ADMIN_PASSWORD='...' ./run.sh          # HTTP :8000（设备 + 本机浏览器调试）
+#   KINECHO_ADMIN_PASSWORD='...' ./run.sh --tls    # 再加一个 HTTPS :8443（手机录音必须走这个）
 #   PORT=9000 HTTPS_PORT=9443 ./run.sh --tls
-#   KINECHO_TOKEN=xxxx ./run.sh
 #
-# 手机端注意：浏览器只允许在 HTTPS 或 localhost 下调用麦克风。
-# 局域网用 http 打开时"按住说话"会被禁用，所以手机页面要走 https。
+# 没有口令不会启动：本服务现在设计成要放到公网/自建 VPS 上，
+# 共享的默认口令（以前的 dev-token）等于没有防护。
+#
+# 生成口令：  .venv/bin/python genpass.py
+#
+# 手机端注意：浏览器只允许在 HTTPS 或 localhost 下调用麦克风，
+# 所以局域网用 http://<IP>:8000 打开时"按住说话"会被禁用。
 set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -30,20 +32,33 @@ if [ ! -x "$VENV/bin/python" ]; then
     fi
 fi
 
+PY="$VENV/bin/python"
+
+if [ -z "${KINECHO_ADMIN_PASSWORD:-}" ]; then
+    cat >&2 <<'EOF'
+!! 缺少 KINECHO_ADMIN_PASSWORD，拒绝启动。
+
+   生成一个：
+       .venv/bin/python genpass.py
+
+   然后：
+       KINECHO_ADMIN_PASSWORD='刚才生成的口令' ./run.sh --tls
+EOF
+    exit 1
+fi
+
 export KINECHO_DATA_DIR="${KINECHO_DATA_DIR:-$HERE/data}"
-export KINECHO_TOKEN="${KINECHO_TOKEN:-dev-token}"
 PORT="${PORT:-8000}"
 
 IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
 echo "==> 数据目录: $KINECHO_DATA_DIR"
-echo "==> 口令:     ${KINECHO_TOKEN}  （手机上输入这个）"
-echo "==> 设备用:   http://${IP:-<本机IP>}:$PORT"
-
-PY="$VENV/bin/python"
+echo "==> 网页:     http://${IP:-<本机IP>}:$PORT   （第一次打开要输入管理员口令）"
+echo "==> 设备:     先登录网页 -> “添加设备”拿配对码 -> 填进设备配网页面"
+echo "==> 提示:     KINECHO_ADMIN_PASSWORD 不要写进 git，也不要用短口令"
 
 if [ "$TLS" = "0" ]; then
-    echo "==> 手机用:   http://${IP:-<本机IP>}:$PORT  （手机录音需要 HTTPS，请加 --tls）"
-    exec "$PY" -m uvicorn app:app --host 0.0.0.0 --port "$PORT"
+    export KINECHO_COOKIE_SECURE=0   # 本机 http 调试，cookie 不带 Secure
+    exec "$PY" -m uvicorn app:app --host 0.0.0.0 --port "$PORT" --proxy-headers
 fi
 
 CERT="${KINECHO_TLS_CERT:-$HERE/certs/cert.pem}"
@@ -51,14 +66,15 @@ KEY="${KINECHO_TLS_KEY:-$HERE/certs/key.pem}"
 [ -f "$CERT" ] || { echo "!! 找不到证书 $CERT，先跑 tools/gen_cert.sh"; exit 1; }
 HTTPS_PORT="${HTTPS_PORT:-8443}"
 
-echo "==> 手机用:   https://${IP:-<本机IP>}:$HTTPS_PORT"
+echo "==> 手机用:   https://${IP:-<本机IP>}:$HTTPS_PORT   （录音需要 HTTPS）"
 
-# 两个 uvicorn 进程共用同一个 data 目录：SQLite 已开 WAL + busy_timeout，
-# WAV 文件按消息 id 落盘，互不覆盖。
-"$PY" -m uvicorn app:app --host 0.0.0.0 --port "$HTTPS_PORT" \
-      --ssl-certfile "$CERT" --ssl-keyfile "$KEY" &
+# 两个 uvicorn 进程共用同一个 data 目录：SQLite 开了 WAL + busy_timeout，
+# WAV 文件按消息 id 落盘，互不覆盖。cookie 的 Secure 属性按各自协议给。
+KINECHO_COOKIE_SECURE=1 "$PY" -m uvicorn app:app --host 0.0.0.0 --port "$HTTPS_PORT" \
+      --ssl-certfile "$CERT" --ssl-keyfile "$KEY" --proxy-headers &
 HTTPS_PID=$!
-"$PY" -m uvicorn app:app --host 0.0.0.0 --port "$PORT" &
+KINECHO_COOKIE_SECURE=0 "$PY" -m uvicorn app:app --host 0.0.0.0 --port "$PORT" \
+      --proxy-headers &
 HTTP_PID=$!
 
 cleanup() {

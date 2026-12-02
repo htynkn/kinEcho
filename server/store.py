@@ -148,8 +148,37 @@ class Store:
                     last_poll INTEGER,
                     info      TEXT
                 );
+                CREATE TABLE IF NOT EXISTS pair_codes (
+                    code_hash  TEXT PRIMARY KEY,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL,
+                    used_at    INTEGER
+                );
+                CREATE TABLE IF NOT EXISTS sessions (
+                    token_hash TEXT PRIMARY KEY,
+                    created_at INTEGER NOT NULL,
+                    expires_at INTEGER NOT NULL
+                );
                 """
             )
+            # 老库升级：devices 原来是 last_seen/last_poll 的裸表，加设备令牌列
+            self._ensure_columns(
+                "devices",
+                {"token_sha256": "TEXT", "created_at": "INTEGER NOT NULL DEFAULT 0"},
+            )
+            self._db.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_devices_token ON devices (token_sha256)"
+            )
+            self._db.execute(
+                "CREATE INDEX IF NOT EXISTS idx_sessions_expiry ON sessions (expires_at)"
+            )
+
+    def _ensure_columns(self, table: str, columns: dict[str, str]) -> None:
+        """SQLite 没有 ADD COLUMN IF NOT EXISTS，只能先查 table_info 再补。"""
+        have = {row["name"] for row in self._db.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns.items():
+            if name not in have:
+                self._db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     # ---------------------------------------------------------------- 消息
 
@@ -189,19 +218,29 @@ class Store:
             self._touch_device_locked(device, seen=True)
         return self.get_message(msg_id)  # type: ignore[return-value]
 
-    def get_message(self, msg_id: int, include_deleted: bool = False) -> dict | None:
+    def get_message(
+        self, msg_id: int, include_deleted: bool = False, device: str | None = None
+    ) -> dict | None:
+        """``device`` 不为空时连带校验归属，设备面接口一律要带。"""
         sql = "SELECT * FROM messages WHERE id = ?"
+        args: list = [msg_id]
         if not include_deleted:
             sql += " AND deleted_at IS NULL"
+        if device is not None:
+            sql += " AND device = ?"
+            args.append(device)
         with self._lock:
-            row = self._db.execute(sql, (msg_id,)).fetchone()
+            row = self._db.execute(sql, args).fetchone()
         return _row_to_message(row) if row else None
 
-    def audio_path(self, msg_id: int) -> Path | None:
+    def audio_path(self, msg_id: int, device: str | None = None) -> Path | None:
+        sql = "SELECT file FROM messages WHERE id = ? AND deleted_at IS NULL"
+        args: list = [msg_id]
+        if device is not None:
+            sql += " AND device = ?"
+            args.append(device)
         with self._lock:
-            row = self._db.execute(
-                "SELECT file FROM messages WHERE id = ? AND deleted_at IS NULL", (msg_id,)
-            ).fetchone()
+            row = self._db.execute(sql, args).fetchone()
         return (self.data_dir / row["file"]) if row else None
 
     def list_messages(
@@ -240,24 +279,43 @@ class Store:
             ).fetchall()
         return [_row_to_message(r) for r in rows]
 
-    def mark_played(self, msg_id: int) -> dict | None:
+    def mark_played(self, msg_id: int, device: str | None = None) -> dict | None:
+        sql = "UPDATE messages SET played_at = ? WHERE id = ? AND played_at IS NULL"
+        args: list = [now_ms(), msg_id]
+        if device is not None:
+            sql += " AND device = ?"
+            args.append(device)
         with self._lock, self._db:
-            self._db.execute(
-                "UPDATE messages SET played_at = ? WHERE id = ? AND played_at IS NULL",
-                (now_ms(), msg_id),
-            )
-        return self.get_message(msg_id)
+            self._db.execute(sql, args)
+        return self.get_message(msg_id, device=device)
 
-    def delete_message(self, msg_id: int) -> bool:
+    def delete_message(self, msg_id: int, device: str | None = None) -> bool:
+        sql = "SELECT file FROM messages WHERE id = ? AND deleted_at IS NULL"
+        args: list = [msg_id]
+        if device is not None:
+            sql += " AND device = ?"
+            args.append(device)
         with self._lock, self._db:
-            row = self._db.execute(
-                "SELECT file FROM messages WHERE id = ? AND deleted_at IS NULL", (msg_id,)
-            ).fetchone()
+            row = self._db.execute(sql, args).fetchone()
             if not row:
                 return False
             self._db.execute("UPDATE messages SET deleted_at = ? WHERE id = ?", (now_ms(), msg_id))
         _unlink_quietly(self.data_dir / row["file"])
         return True
+
+    def purge_older_than(self, cutoff_ms: int) -> int:
+        """留存策略：硬删除 ``created_at < cutoff`` 的消息和文件。"""
+        with self._lock, self._db:
+            rows = self._db.execute(
+                "SELECT id, file FROM messages WHERE created_at < ?", (cutoff_ms,)
+            ).fetchall()
+            if rows:
+                self._db.executemany(
+                    "DELETE FROM messages WHERE id = ?", [(r["id"],) for r in rows]
+                )
+        for r in rows:
+            _unlink_quietly(self.data_dir / r["file"])
+        return len(rows)
 
     def purge_device(self, device: str) -> int:
         """一键清除：软删除该设备的所有消息并删文件。"""
@@ -272,6 +330,97 @@ class Store:
         for r in rows:
             _unlink_quietly(self.data_dir / r["file"])
         return len(rows)
+
+    # ------------------------------------------------------------ 设备身份
+
+    def bind_device_token(
+        self, device: str, token_sha256: str, info: str | None = None
+    ) -> dict:
+        """claim 成功：登记设备并写入令牌哈希（同一个 id 重复 claim 换新令牌）。"""
+        ts = now_ms()
+        with self._lock, self._db:
+            self._db.execute(
+                "INSERT OR IGNORE INTO devices (id, created_at) VALUES (?, ?)", (device, ts)
+            )
+            self._db.execute(
+                """UPDATE devices SET token_sha256 = ?, last_seen = ?,
+                          info = COALESCE(?, info),
+                          created_at = CASE WHEN created_at = 0 THEN ? ELSE created_at END
+                   WHERE id = ?""",
+                (token_sha256, ts, info, ts, device),
+            )
+        return {"id": device, "created_at": ts}
+
+    def device_for_token(self, token_sha256: str) -> dict | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT * FROM devices WHERE token_sha256 = ?", (token_sha256,)
+            ).fetchone()
+        return _row_to_device(row) if row else None
+
+    def list_devices(self) -> list[dict]:
+        with self._lock:
+            rows = self._db.execute("SELECT id FROM devices ORDER BY created_at, id").fetchall()
+        return [self.device_status(r["id"]) for r in rows]
+
+    def revoke_device(self, device: str) -> bool:
+        """吊销设备令牌；已发出去的消息保留，设备下次请求就 401。"""
+        with self._lock, self._db:
+            cur = self._db.execute(
+                "UPDATE devices SET token_sha256 = NULL WHERE id = ?", (device,)
+            )
+            return cur.rowcount > 0
+
+    # ------------------------------------------------------------ 配对码/会话
+
+    def issue_pair_code(self, code_hash: str, ttl_ms: int) -> int:
+        """存一个一次性的配对码哈希，返回过期时间戳。"""
+        ts = now_ms()
+        expires = ts + ttl_ms
+        with self._lock, self._db:
+            self._db.execute(
+                "DELETE FROM pair_codes WHERE expires_at < ? OR used_at IS NOT NULL", (ts,)
+            )
+            self._db.execute(
+                "INSERT INTO pair_codes (code_hash, created_at, expires_at) VALUES (?, ?, ?)",
+                (code_hash, ts, expires),
+            )
+        return expires
+
+    def consume_pair_code(self, code_hash: str) -> bool:
+        """原子取用：同一条配对码只有一个请求能成功。"""
+        ts = now_ms()
+        with self._lock, self._db:
+            cur = self._db.execute(
+                """UPDATE pair_codes SET used_at = ?
+                   WHERE code_hash = ? AND used_at IS NULL AND expires_at > ?""",
+                (ts, code_hash, ts),
+            )
+            return cur.rowcount > 0
+
+    def create_session(self, token_hash: str, ttl_ms: int) -> int:
+        ts = now_ms()
+        expires = ts + ttl_ms
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM sessions WHERE expires_at < ?", (ts,))
+            self._db.execute(
+                "INSERT OR REPLACE INTO sessions (token_hash, created_at, expires_at)"
+                " VALUES (?, ?, ?)",
+                (token_hash, ts, expires),
+            )
+        return expires
+
+    def session_valid(self, token_hash: str) -> bool:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT 1 FROM sessions WHERE token_hash = ? AND expires_at > ?",
+                (token_hash, now_ms()),
+            ).fetchone()
+        return bool(row)
+
+    def delete_session(self, token_hash: str) -> None:
+        with self._lock, self._db:
+            self._db.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
 
     # ---------------------------------------------------------------- 设备
 
@@ -333,6 +482,16 @@ class Store:
     def close(self) -> None:
         with self._lock:
             self._db.close()
+
+
+def _row_to_device(row: sqlite3.Row) -> dict:
+    return {
+        "id": row["id"],
+        "created_at": row["created_at"],
+        "last_seen": row["last_seen"],
+        "last_poll": row["last_poll"],
+        "info": row["info"],
+    }
 
 
 def _row_to_message(row: sqlite3.Row) -> dict:

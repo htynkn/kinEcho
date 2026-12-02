@@ -15,12 +15,14 @@
     <h1>小伴音盒</h1>
   </div>
   <div class="status" id="status-text">连接中…</div>
+  <button class="logout" id="logout-btn" type="button" hidden>退出</button>
 </header>
 
 <main>
   <section class="hint" id="hint">
     按住下面的按钮说话，松开就发给孩子。<br>
     孩子按住设备左键说话、拍右键听。
+    <button class="link-btn" id="pair-btn" type="button">添加设备 / 重新配对</button>
   </section>
 
   <ul class="messages" id="messages"></ul>
@@ -38,12 +40,24 @@
 
 <div class="sheet" id="login" hidden>
   <form class="sheet-box" id="login-form">
-    <h2>输入家庭口令</h2>
-    <p>设备和服务端共用的口令，第一次打开时填一次即可。</p>
-    <input id="token-input" type="password" inputmode="text" autocomplete="current-password" placeholder="口令">
+    <h2>登录</h2>
+    <p>输入服务端设置的 <code>KINECHO_ADMIN_PASSWORD</code>，登录状态会保持 7 天。</p>
+    <input id="password-input" type="password" autocomplete="current-password" placeholder="密码" required>
     <button type="submit">进入</button>
     <p class="error" id="login-error"></p>
   </form>
+</div>
+
+<div class="sheet" id="pair" hidden>
+  <div class="sheet-box">
+    <h2>配对码</h2>
+    <p><b id="pair-code">····-····</b></p>
+    <p>10 分钟内有效，只能用一次。填进设备的配网页面（或 <code>sim_device.py claim --code</code>）。</p>
+    <h2 class="device-title">已配对设备</h2>
+    <ul class="device-list" id="device-list"></ul>
+    <button type="button" id="pair-close">关闭</button>
+    <p class="error" id="pair-error"></p>
+  </div>
 </div>
 
 <script src="/static/app.js"></script>
