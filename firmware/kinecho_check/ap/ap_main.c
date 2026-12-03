@@ -26,6 +26,7 @@
 #include "ke_led.h"
 #include "ke_keys.h"
 #include "ke_audio.h"
+#include "ke_voice.h"
 #include "ke_net.h"
 #include "ke_api.h"
 
@@ -172,7 +173,7 @@ static void do_claim(const char *code)
 		/* 不阻断使用，但要大声说出来：下次重启就丢令牌了 */
 		KE_LOG("！！配对成功但令牌没写进 flash，重启会丢\r\n");
 	}
-	ke_audio_beep(KE_BEEP_OK);
+	ke_voice_say(KE_VOICE_PAIRED, abort_on_any_key);
 	KE_LOG("配对完成：设备 %s 已就绪\r\n", ke_config()->device);
 
 	s_newest_id = ke_api_latest_id();
@@ -188,15 +189,26 @@ static void enter_setup(void)
 	s_play_ignore_key2 = false;
 
 	KE_LOG("进入配网模式（同时按住两个键 5 秒触发）\r\n");
+	ke_led_set_state(KE_LED_SETUP);
+	ke_voice_say(KE_VOICE_SETUP, abort_on_any_key);
 	int rc = ke_setup_run();
 	KE_LOG("配网结束 rc=%d\r\n", rc);
 
-	/* Wi-Fi/令牌可能变了，按新配置重走一次 */
+	/* Wi-Fi/令牌可能变了，按新配置重走一次；连上后再把结果说出来 */
+	if (ke_config()->ssid[0]) {
+		ke_voice_say(KE_VOICE_NET_CONNECTING, abort_on_any_key);
+	}
 	ke_led_set_state(KE_LED_WIFI);
-	ke_net_wifi_connect(20000);
+	bool net = ke_net_wifi_connect(20000);
 	if (ke_config_claimed()) {
+		ke_voice_say(net ? KE_VOICE_PAIRED : KE_VOICE_NET_FAIL, abort_on_any_key);
+		if (net) {
+			ke_voice_say(KE_VOICE_SAY, abort_on_any_key);   /* 滴声后说话的引导 */
+		}
 		s_newest_id = ke_api_latest_id();
 		KE_LOG("配网后已就绪：最新下行留言 #%d\r\n", s_newest_id);
+	} else if (ke_config()->ssid[0]) {
+		ke_voice_say(net ? KE_VOICE_NET_OK : KE_VOICE_NET_FAIL, abort_on_any_key);
 	}
 	refresh_idle_led();
 }
@@ -211,6 +223,8 @@ static bool on_key1_pressed(void)
 		KE_LOG("按下瞬间读到高电平，忽略\r\n");
 		return false;
 	}
+	/* 先给一声短促的"滴"：提示语里说的"滴声后说话"就是这个 */
+	ke_audio_beep(KE_BEEP_REC);
 	ke_led_set_state(KE_LED_REC);
 
 	int n = ke_audio_record(s_rec_pcm, KE_REC_MAX_SAMPLES);
@@ -238,15 +252,15 @@ static bool on_key1_pressed(void)
 	if (!ke_net_wifi_online() && !ke_net_wifi_connect(15000)) {
 		KE_LOG("没网，录音发不出去\r\n");
 		ke_led_flash_red();
-		ke_audio_beep(KE_BEEP_ERR);
+		ke_voice_say(KE_VOICE_NO_NET, abort_on_any_key);
 		return false;
 	}
 
 	if (ke_api_upload(s_rec_wav, wav_len, NULL) == 0) {
-		ke_audio_beep(KE_BEEP_OK);
+		ke_voice_say(KE_VOICE_SENT, abort_on_any_key);
 	} else {
 		ke_led_flash_red();
-		ke_audio_beep(KE_BEEP_ERR);
+		ke_voice_say(KE_VOICE_SEND_FAIL, abort_on_any_key);
 	}
 	return false;
 }
@@ -405,7 +419,7 @@ static int poll_inbox(void)
 	}
 	if (added > 0) {
 		KE_LOG("收到 %d 条新留言（队列 %d）\r\n", added, s_queue_n);
-		ke_audio_beep(KE_BEEP_NEW);
+		ke_voice_say(KE_VOICE_NEW_MSG, abort_on_any_key);
 	} else {
 		static int quiet = 0;
 		if (++quiet % 3 == 0) {      /* 约每分钟一行，证明它还活着 */
@@ -477,8 +491,16 @@ static void app_task(void *arg)
 		}
 	}
 
+	ke_voice_init();
+
+	if (ke_config()->ssid[0]) {
+		ke_voice_say(KE_VOICE_NET_CONNECTING, abort_on_any_key);
+	}
 	ke_led_set_state(KE_LED_WIFI);
-	ke_net_wifi_connect(20000);
+	bool net = ke_net_wifi_connect(20000);
+	if (ke_config()->ssid[0]) {
+		ke_voice_say(net ? KE_VOICE_NET_OK : KE_VOICE_NET_FAIL, abort_on_any_key);
+	}
 	refresh_idle_led();
 
 	int net_fail = 0;
@@ -489,6 +511,10 @@ static void app_task(void *arg)
 	s_newest_id = ke_api_latest_id();
 	KE_LOG("就绪：按住 KEY1 说话，拍 KEY2 听，长按 KEY2 重播最新一条（最新 #%d）\r\n",
 	       s_newest_id);
+	if (ke_config_claimed()) {
+		/* 只在开机时讲一次怎么用：平时靠灯的呼吸/闪烁和一声"滴"就够了 */
+		ke_voice_say(KE_VOICE_READY, abort_on_any_key);
+	}
 
 	uint32_t boot_ms = rtos_get_time();
 	int raw_div = 0;
@@ -531,6 +557,7 @@ static void app_task(void *arg)
 				KE_LOG("还没配对：同时按住两个键 5 秒进配网，"
 				       "或串口输 `kinecho claim <配对码>`\r\n");
 				ke_config_log();
+				ke_voice_say(KE_VOICE_UNPAIRED, abort_on_any_key);
 			}
 			rtos_delay_milliseconds(200);
 			continue;

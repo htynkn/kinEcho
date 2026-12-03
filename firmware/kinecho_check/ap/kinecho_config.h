@@ -39,7 +39,7 @@
 #define KE_SERVER_PORT        80
 #endif
 #ifndef KE_SERVER_TLS
-#define KE_SERVER_TLS         0     /* 1 = https；固件还没实现 TLS，置 1 会直接报错放弃请求 */
+#define KE_SERVER_TLS         0     /* 1 = https（mbedtls，见 ke_tls.c）；纯局域网 http 就留 0 */
 #endif
 #ifndef KE_SERVER_FALLBACK_IP
 #define KE_SERVER_FALLBACK_IP ""    /* 域名解析失败时的兜底 IP，可留空 */

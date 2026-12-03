@@ -224,7 +224,28 @@ sessions(token_hash, created_at, expires_at)
 | 空闲无新消息 | 灭 | — | 省电，也不干扰 |
 | 操作反馈（太短/没消息） | 绿 | 单闪 150 ms | 配合提示音 |
 
-提示音（`ke_audio_beep`）：新留言=两声上行轻快音，发送成功=两声短音，出错=两声低音，无消息=单短音。
+提示音（`ke_audio_beep`）：开始录音=单短“滴”，新留言/发送成功/出错各有短音。
+
+### 4.2.1 语音播报（不只是灯）
+
+灯只能表达“在干什么”，表达不了“为什么”——第一次用的时候"黄灯慢闪"和"黄灯三闪"
+几乎没人分得出来。所以每个关键状态配一句人声（离线 TTS 生成、IMA ADPCM 压进 flash，
+不联网也能说，解码见 `ap/ke_voice.c`，素材生成见 `firmware/tools/gen_voice.py`）：
+
+| 时机 | 播报 |
+|---|---|
+| 开机有 Wi-Fi 配置 | 正在连接网络 |
+| 连上 / 没连上 | 网络已连接 / 网络连不上，正在重试 |
+| 两键 5 s 进配网 | 进入配网模式，请用手机连接小伴音盒 |
+| 配对成功（配网页或串口 claim） | 配对成功（配网页路径再补一句“请在滴声后说话”） |
+| 开机还没配对 | 还没有配对，请同时按住两个按键五秒 |
+| 收到新留言 | 你有一条新消息 |
+| 开机就绪（已配对） | 按住左边按键说话，拍一下右边按键收听 |
+| 上传成功 / 失败 | 消息已经发送 / 发送失败，请再说一次 |
+| 录音时没网 | 网络还没连上，请稍后再试 |
+| 按下 KEY1 | 单短“滴”（就是提示语里说的那个滴声） |
+
+播报可被按键立刻打断（和长轮询/放音用同一套 abort 回调），不会卡住录音和配网手势。
 
 ### 4.3 设备端状态机（单任务顺序执行）
 
@@ -355,24 +376,25 @@ server/
 
 ## 8. 烧板联调顺序
 
-> 阶段说明：服务端已经换成**两个认证面**（家长会话 cookie / 设备 per-device token），
-> 固件侧 `ke_net.c` 还是上一版的"编译期共享口令 + 人机共用路径"。下面前 3 步不需要硬件，
-> 第 4 步开始需要先把固件改到新协议（`/api/v1/device/<dev>/*` + claim 后的令牌）。
+> 阶段说明：服务端是**两个认证面**（家长会话 cookie / 设备 per-device token），
+> 固件侧 `ke_net.c` + `ke_api.c` 已对齐新协议（`/api/v1/device/<dev>/*` + claim 令牌 + TLS）。
+> 前 3 步不需要硬件，第 4 步开始上板。
 
 1. 起服务：`cd server && ./run.sh`（首次会自动生成管理员口令写入 `server/.env.local`，已 gitignore）；
    浏览器 `http://localhost:8000` 登录、确认能录能放。
 2. 配一台模拟设备：`tools/sim_device.py pair-code` 拿码 → `claim --code ...` → `listen`，
    网页说一句 → 终端应打印"收到 #N … 回报已播"。
 3. 验证吊销：网页或 `tools/sim_device.py revoke` → `listen` 应立刻 401。
-5. `firmware/tools/build.sh flash`。没配 Wi-Fi/地址也能编译，设备会进"待配对"状态（琥珀三闪）。
-6. 配网（二选一）：
+4. `firmware/tools/build.sh flash`。没配 Wi-Fi/地址也能编译，设备会进"待配对"状态（琥珀三闪）。
+5. 配网（二选一）：
    - **配网页**：同时按住两个键 5 秒 → 手机连 `KinEcho-Setup` → 打开 `http://192.168.188.1/`
      → 填 Wi-Fi、服务端地址、配对码 → 看页面上的结果
-   - **串口**：
+   - **串口**（串口上先发 `ap_cmd`，`tools/cmd.py` 会自动补）：
      ```bash
      python3 firmware/tools/cmd.py "kinecho wifi <ssid> <pass>"
      python3 firmware/tools/cmd.py "kinecho host <域名或内网IP> <端口>"
      python3 firmware/tools/cmd.py "kinecho claim ABCD-EFGH" --wait 10
+     python3 firmware/tools/cmd.py "kinecho cfgdump"      # 配不上时看 flash 实际存了什么
      ```
 6. 串口看日志：应出现 `已联网，IP=… 服务端=…`、`配对完成：设备 kinecho 已就绪`、`就绪：按住 KEY1 …`。
 7. 按住 KEY1 说一句 → 网页应出现"孩子"的留言（灯：录音时红常亮，松手后恢复待机灯效 → 提示音）。

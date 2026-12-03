@@ -2,12 +2,21 @@
 /*
  * 串口配网/调试命令（115200，命令前缀 `kinecho`）
  *
+ * ★ 串口上要先发 `ap_cmd`：UART 上挂着的是 CP（Wi-Fi 核）的 shell，
+ *   它只把 `ap_cmd <命令>` 转给 AP。所以终端里要敲：
+ *
+ *       ap_cmd kinecho show
+ *       ap_cmd kinecho wifi MyWiFi mypassword
+ *
+ *   （tools/cmd.py 会自动补这个前缀，直接 `cmd.py "kinecho show"` 就行。）
+ *
  *     kinecho show                       看当前配置（令牌只打前 6 位）
+ *     kinecho cfgdump                    十六进制打内存/flash 配置，诊断"掉配置"用
  *     kinecho host <域名|IP> [端口]       服务端地址；端口默认 80
  *     kinecho fallback <IP> | clear      DNS 失败时的兜底 IP
  *     kinecho wifi <ssid> <password>     Wi-Fi
  *     kinecho device <名字>               设备名（配对时上报）
- *     kinecho tls on|off                 https（固件还没实现 TLS，先别开）
+ *     kinecho tls on|off                 https 开关（私网 http 调试可以不开）
  *     kinecho claim <配对码>              用家长网页上的一次性码换设备令牌
  *     kinecho reset                      清空配置，回落编译期默认值
  *

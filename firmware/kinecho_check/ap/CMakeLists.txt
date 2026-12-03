@@ -8,6 +8,8 @@ set(srcs
     ke_led.c
     ke_keys.c
     ke_audio.c
+    ke_voice.c
+    ke_voice_data.c
     ke_net.c
     ke_tls.c
     ke_ca.c

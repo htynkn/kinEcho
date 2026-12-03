@@ -38,7 +38,7 @@ typedef struct {
 	char     host[KE_CFG_HOST_LEN];      /* 域名或 IP */
 	char     fallback_ip[KE_CFG_IP_LEN]; /* DNS 挂了时的兜底 IP，可留空 */
 	uint16_t port;
-	uint8_t  tls;                        /* 0 = http；1 = https（固件还没实现 TLS） */
+	uint8_t  tls;                        /* 0 = http；1 = https（ke_tls.c） */
 	uint8_t  reserved;
 
 	char     device[KE_CFG_DEV_LEN];     /* 设备名，claim 时上报 */
@@ -67,6 +67,9 @@ bool ke_config_set_token(const char *token);
 
 /* 写入 easyflash；返回 false 表示写失败（flash 坏/分区不够） */
 bool ke_config_save(void);
+
+/* 十六进制打印内存里的配置和 flash 里读出来的一份（诊断 CRC / 掉配置用） */
+void ke_config_dump(void);
 
 /* 清掉 easyflash 里的记录并回落默认值（不自动落盘，调用方自己决定） */
 void ke_config_reset(void);

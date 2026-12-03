@@ -27,3 +27,4 @@ server/certs/
 server/data/
 # 串口抓的日志
 *.log
+firmware/tools/.voice_cache/

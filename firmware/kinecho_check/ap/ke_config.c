@@ -11,6 +11,8 @@
 #include "ke_ca.h"
 #include "ke_config.h"
 
+#include <stddef.h>
+
 #define TAG     "KE-CFG"
 #define CFG_KEY "kecfg"
 #define CA_KEY  "keca"
@@ -27,24 +29,73 @@ static void ke_config_load_ca(void);   /* 定义在后面，init 里要用 */
 
 /* ---------------------------------------------------------------- 工具 */
 
-static uint32_t crc32_calc(const uint8_t *data, int len)
+static uint32_t crc32_upd(uint32_t crc, const uint8_t *data, int len)
 {
-	uint32_t crc = 0xFFFFFFFFu;
 	for (int i = 0; i < len; i++) {
 		crc ^= data[i];
 		for (int b = 0; b < 8; b++) {
 			crc = (crc >> 1) ^ (0xEDB88320u & (uint32_t)(-(int32_t)(crc & 1)));
 		}
 	}
+	return crc;
+}
+
+/* 把 crc 字段当 0 参与计算，避免"算出来的值写进去又对不上"。
+ * 这里刻意**不做整结构体栈拷贝**：288 字节的临时对象在调用方栈紧张时
+ * 反而会制造更难查的问题，直接按字段边界分段算即可。 */
+static uint32_t cfg_crc(const ke_cfg_t *c)
+{
+	static const uint8_t zeros[4] = {0, 0, 0, 0};
+	const size_t off = offsetof(ke_cfg_t, crc);
+	uint32_t crc = 0xFFFFFFFFu;
+
+	crc = crc32_upd(crc, (const uint8_t *)c, (int)off);
+	crc = crc32_upd(crc, zeros, 4);
+	crc = crc32_upd(crc, (const uint8_t *)c + off + 4,
+	                (int)(sizeof(*c) - off - 4));
 	return ~crc;
 }
 
-/* 把 crc 字段当 0 参与计算，避免"算出来的值写进去又对不上" */
-static uint32_t cfg_crc(const ke_cfg_t *c)
+/* 字段级体检：字符串必须在自己的数组内以 NUL 结尾，且只含可打印 ASCII。
+ * 校验失败时靠它判断"这份配置虽然 CRC 不对，但是不是还能用"。 */
+static bool str_ok(const char *s, int cap)
 {
-	ke_cfg_t tmp = *c;
-	tmp.crc = 0;
-	return crc32_calc((const uint8_t *)&tmp, sizeof(tmp));
+	for (int i = 0; i < cap; i++) {
+		if (s[i] == '\0') {
+			return true;
+		}
+		unsigned char ch = (unsigned char)s[i];
+		if (ch < 0x20 || ch > 0x7E) {
+			return false;
+		}
+	}
+	return false;
+}
+
+static bool cfg_sane(const ke_cfg_t *c)
+{
+	if (c->port == 0 || c->tls > 1) {
+		return false;
+	}
+	return str_ok(c->host, sizeof(c->host))
+	       && str_ok(c->fallback_ip, sizeof(c->fallback_ip))
+	       && str_ok(c->device, sizeof(c->device))
+	       && str_ok(c->token, sizeof(c->token))
+	       && str_ok(c->ssid, sizeof(c->ssid))
+	       && str_ok(c->pass, sizeof(c->pass));
+}
+
+static void hexdump(const char *tag, const uint8_t *p, int len)
+{
+	char line[80];
+	for (int off = 0; off < len; off += 16) {
+		int n = 0;
+		n += os_snprintf(line + n, sizeof(line) - n, "%s %03x:", tag, off);
+		for (int i = 0; i < 16 && off + i < len && n < (int)sizeof(line) - 4; i++) {
+			n += os_snprintf(line + n, sizeof(line) - n, " %02x", p[off + i]);
+		}
+		KE_LOG("%s\r\n", line);
+	}
 }
 
 /*
@@ -122,9 +173,27 @@ void ke_config_init(void)
 	}
 
 	if (why) {
-		KE_LOG("配置：%s（flash 里 %d 字节），回落默认值\r\n", why, n);
+		KE_LOG("配置：%s（flash 里 %d 字节）\r\n", why, n);
+		KE_LOG("配置：magic=%08x version=%u crc 存的=%08x 算的=%08x\r\n",
+		       (unsigned)from_flash.magic, (unsigned)from_flash.version,
+		       (unsigned)from_flash.crc, (unsigned)crc);
+		hexdump("cfg", (const uint8_t *)&from_flash, 48);
+
+		/* 只坏在 CRC 上、结构头和字段都还像样时，宁可先用起来：
+		 * 带 token 的配置丢了就得重新配对，代价比一个可疑但能用的配置大得多。 */
+		if (!os_strcmp(why, "crc 校验失败") && cfg_sane(&from_flash)) {
+			KE_LOG("配置：字段看着正常，先按原样用（重新保存时会重算 CRC）\r\n");
+			s_cfg = from_flash;
+			s_cfg.crc = crc;
+			ke_config_log();
+			ke_config_load_ca();
+			return;
+		}
+
+		KE_LOG("配置：回落编译期默认值\r\n");
 		cfg_fill_defaults(&s_cfg);
 		ke_config_log();
+		ke_config_load_ca();
 		return;
 	}
 
@@ -156,12 +225,43 @@ bool ke_config_save(void)
 		return false;
 	}
 	KE_LOG("配置：已保存 %d 字节\r\n", (int)sizeof(s_cfg));
+
+	/* 写完立刻读回来比一次。这一条日志是判断"配对重启就丢"类问题的关键：
+	 * 写成功 ≠ 读到的东西一样（easyflash 的写入/回读/GC 都可能有坑）。 */
+	ke_cfg_t rb;
+	os_memset(&rb, 0, sizeof(rb));
+	int n = bk_get_env_enhance(CFG_KEY, &rb, sizeof(rb));
+	bool same = (n == (int)sizeof(rb)) && !os_memcmp(&rb, &s_cfg, sizeof(rb));
+	KE_LOG("配置：回读 %d 字节，%s（crc=%08x）\r\n",
+	       n, same ? "和写入一致" : "和写入不一致！", (unsigned)s_cfg.crc);
+	if (!same) {
+		hexdump("写", (const uint8_t *)&s_cfg, 32);
+		hexdump("读", (const uint8_t *)&rb, 32);
+	}
 	return true;
 }
 
-void ke_config_reset(void)
+void ke_config_dump(void)
 {
-	/* 先恢复内存，再尽力把 flash 里的记录删掉。
+	KE_LOG("配置：sizeof=%d 内存 crc=%08x 重算=%08x\r\n",
+	       (int)sizeof(s_cfg), (unsigned)s_cfg.crc, (unsigned)cfg_crc(&s_cfg));
+	hexdump("ram", (const uint8_t *)&s_cfg, (int)sizeof(s_cfg));
+
+	ke_cfg_t rb;
+	os_memset(&rb, 0, sizeof(rb));
+	int n = bk_get_env_enhance(CFG_KEY, &rb, sizeof(rb));
+	if (n <= 0) {
+		KE_LOG("配置：flash 里没有记录\r\n");
+		return;
+	}
+	KE_LOG("配置：flash 回读 %d 字节 magic=%08x version=%u crc=%08x 重算=%08x\r\n",
+	       n, (unsigned)rb.magic, (unsigned)rb.version,
+	       (unsigned)rb.crc, (unsigned)cfg_crc(&rb));
+	hexdump("rom", (const uint8_t *)&rb, n <= (int)sizeof(rb) ? n : (int)sizeof(rb));
+}
+
+void ke_config_reset(void)
+{	/* 先恢复内存，再尽力把 flash 里的记录删掉。
 	 * easyflash 的删除失败不应该阻止设备回到"可配网"状态。 */
 	cfg_fill_defaults(&s_cfg);
 	EfErrCode rc = bk_set_env(CFG_KEY, NULL);

@@ -27,6 +27,7 @@ static void cmd_help(void)
 {
 	BK_LOGI(TAG, "用法：\r\n");
 	BK_LOGI(TAG, "  kinecho show                     看当前配置\r\n");
+	BK_LOGI(TAG, "  kinecho cfgdump                  十六进制打印内存/flash 配置（诊断 CRC 用）\r\n");
 	BK_LOGI(TAG, "  kinecho host <域名|IP> [端口]     服务端地址，端口默认 80\r\n");
 	BK_LOGI(TAG, "  kinecho fallback <IP> | clear     DNS 失败时的兜底 IP\r\n");
 	BK_LOGI(TAG, "  kinecho wifi <ssid> <password>   Wi-Fi\r\n");
@@ -58,6 +59,11 @@ static void cli_kinecho(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 
 	if (!os_strcmp(sub, "show")) {
 		ke_config_log();
+		return;
+	}
+
+	if (!os_strcmp(sub, "cfgdump")) {
+		ke_config_dump();
 		return;
 	}
 
@@ -189,7 +195,7 @@ static void cli_kinecho(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 
 #define KE_CLI_CMD_CNT (sizeof(s_kinecho_commands) / sizeof(struct cli_command))
 static const struct cli_command s_kinecho_commands[] = {
-	{ "kinecho", "kinecho {show|host|fallback|wifi|device|tls|claim|reset}", cli_kinecho },
+	{ "kinecho", "kinecho {show|cfgdump|host|fallback|wifi|device|tls|claim|reset}", cli_kinecho },
 };
 
 void ke_cli_init(void)
