@@ -102,9 +102,10 @@ jobs:
       - name: Install SDK packages
         run: |
           # compileSdk 37 是 Expo SDK 58 的 AAR 元数据下限；targetSdk 36 = Android 16
+          # 注意平台包名是 android-37.0（带小版本号），不是 android-37
           sdkmanager --install \
             "platform-tools" \
-            "platforms;android-37" \
+            "platforms;android-37.0" \
             "build-tools;36.0.0" \
             "ndk;27.1.12297006"
           sdkmanager --list_installed | sed -n '1,20p'
