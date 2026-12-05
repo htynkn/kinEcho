@@ -1,0 +1,106 @@
+name: Server
+
+# 服务端回归：双认证面 + 设备配对 + 限速 + 归属校验（pytest）
+# 再加两条"行为契约"检查：缺口令必须拒绝启动、cookie 不能是 Secure=0 的默认值。
+# 本地等价命令：server/.venv/bin/python -m pytest server/tests -q
+
+on:
+  pull_request:
+    paths:
+      - "server/**"
+      - "docs/protocol.md"
+      - ".github/workflows/server.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "server/**"
+      - "docs/protocol.md"
+      - ".github/workflows/server.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: pytest
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # 只跑一个版本：run.sh 默认的 3.12。多版本矩阵对这个小服务没有额外收益。
+      PYTHON_VERSION: "3.12"
+    defaults:
+      run:
+        working-directory: server
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          enable-cache: true
+          cache-dependency-glob: |
+            server/requirements.txt
+            server/requirements-dev.txt
+
+      - name: Sync dependencies
+        run: |
+          uv venv --python "$PYTHON_VERSION"
+          uv pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Byte-compile
+        run: |
+          .venv/bin/python -m compileall -q \
+            app.py auth.py store.py genpass.py tools/sim_device.py tests/test_api.py
+
+      - name: pytest
+        run: .venv/bin/python -m pytest tests -q
+
+      - name: Fail-closed without KINECHO_ADMIN_PASSWORD
+        working-directory: server
+        run: |
+          # 服务端不该有任何默认口令：没有 KINECHO_ADMIN_PASSWORD 就必须拒绝启动
+          if .venv/bin/python -c "import app" >/dev/null 2>&1; then
+            echo "::error::没有 KINECHO_ADMIN_PASSWORD 时 app 仍然能导入——fail-closed 失效了"
+            exit 1
+          fi
+          echo "ok：缺少口令时拒绝启动"
+
+      - name: run.sh refuses to autogenerate when NO_AUTOGEN=1
+        working-directory: server
+        env:
+          KINECHO_NO_AUTOGEN: "1"
+          KINECHO_ADMIN_PASSWORD: ""
+        run: |
+          # run.sh 默认会生成口令写进 .env.local；生产要求"不给口令就不启动"时
+          # 这个分支必须真的退出非 0
+          if ./run.sh >/tmp/runsh.log 2>&1; then
+            echo "::error::KINECHO_NO_AUTOGEN=1 时 run.sh 仍然启动成功"
+            tail -20 /tmp/runsh.log
+            exit 1
+          fi
+          grep -q "拒绝启动" /tmp/runsh.log || {
+            echo "::error::run.sh 失败但没给出可读原因"
+            cat /tmp/runsh.log
+            exit 1
+          }
+          echo "ok：NO_AUTOGEN=1 且无口令时拒绝启动"
+          rm -f .env.local
+
+      - name: Job summary
+        if: always()
+        working-directory: server
+        run: |
+          {
+            echo "### Server tests (py$PYTHON_VERSION)"
+            echo ""
+            echo "- 认证面：家长会话 cookie / 设备 per-device token"
+            echo "- 覆盖：登录与会话、配对码一次性、令牌归属、限速、吊销、留存清理、CSRF"
+          } >> "$GITHUB_STEP_SUMMARY"

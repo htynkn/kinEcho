@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: Apache-2.0
+/*
+ * 这是**模板**，不是生效的配置。
+ *
+ *   cp ke_local.h.example ke_local.h   # ke_local.h 已被 .gitignore 忽略
+ *   然后填下面的值（只填你需要的，其余留空）
+ *
+ * 不填也能编译：设备启动后是"待配对"状态（琥珀三闪），
+ * 用串口把配置写进 easyflash 就行，比把口令编进固件更安全：
+ *
+ *   kinecho host kinecho.example.com 443      # 或 192.168.1.10 8000
+ *   kinecho wifi 你家Wi-Fi名 你家Wi-Fi口令
+ *   kinecho claim ABCD-EFGH                  # 家长网页上拿的一次性配对码
+ *   kinecho show
+ *
+ * 这里填的值只是 easyflash 里没有记录时的**兜底默认值**。
+ * 一旦用串口配过，就以内置配置为准，改这里不会覆盖它。
+ */
+#pragma once
+
+/* ---------------------------------------------------------------- Wi-Fi */
+#define KE_WIFI_SSID          ""   /* 例：MyHomeWiFi */
+#define KE_WIFI_PASSWORD      ""   /* 例：********（不要提交到 git） */
+
+/* ---------------------------------------------------------------- 服务端 */
+/* 强烈建议写域名：换机器/换 IP 只改 DNS，设备不用重烧。
+ * 纯局域网调试可以直接写服务器 IP（那样完全不依赖 DNS）。 */
+#define KE_SERVER_HOST        ""   /* 例：kinecho.example.com  或  192.168.1.10 */
+#define KE_SERVER_PORT        8000
+#define KE_SERVER_TLS         0    /* 1 = https（固件还没实现 TLS） */
+#define KE_SERVER_FALLBACK_IP ""   /* 例：192.168.1.10（DNS 挂了时的兜底） */
+
+/* ---------------------------------------------------------------- 身份 */
+#define KE_DEVICE_ID          "kinecho"
+/* 令牌留空！烧完板用 `kinecho claim <配对码>` 拿，这样它只存在设备 flash 里，
+ * 不会出现在固件二进制里，也不会进 git。 */
+#define KE_TOKEN              ""
+
+/* ---------------------------------------------------------------- TLS */
+/* 信任锚：留空 = 用内置的 Let's Encrypt 根（公网域名部署，什么都不用做）。
+ * 自己拿 Caddy `tls internal` 建私有 CA 时，把那张根证书 PEM 贴在这里；
+ * 更推荐的做法是烧完板在配网页上传（不用重编译，也不进 git）。 */
+#define KE_TLS_CA_PEM         ""

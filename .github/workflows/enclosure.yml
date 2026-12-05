@@ -1,0 +1,126 @@
+name: Enclosure
+
+# 外壳建模回归：PCB 锚点校验 → 参数化建模 + 自检 → 渲染预览 → 上传可打印件
+# 参考 agentdock/.github/workflows/hardware.yml 的 enclosure job，按 kinEcho
+# 的目录结构（enclosure/ + hardware/）与 build123d 0.13 适配。
+
+on:
+  pull_request:
+    paths:
+      - "enclosure/**"
+      - "hardware/**"
+      - ".github/workflows/enclosure.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "enclosure/**"
+      - "hardware/**"
+      - ".github/workflows/enclosure.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: enclosure-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  enclosure:
+    name: Enclosure (build123d)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: enclosure
+    env:
+      PYTHONUNBUFFERED: "1" # 实时输出进度，模型重建要几分钟，日志不能长时间空着
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          # hardware/*.step 走 Git LFS：不拉 LFS 就只剩 130 字节的指针文件，
+          # import_step 会直接失败。
+          lfs: true
+
+      - name: Verify PCB STEP integrity
+        working-directory: .
+        env:
+          # PCB 改版时：更新此哈希 + pcb_model.py 的 EXPECT 表 + 文件名
+          PCB_SHA256: d4ba5453812655978a7602ca8481c6a75ba43a9017a69249b46b3a12d71d267d
+        run: |
+          ls -lh hardware/*.step
+          if head -c 40 hardware/*.step | grep -q "git-lfs"; then
+            echo "::error::PCB STEP 是 LFS 指针文件，checkout 没拉到实际内容"
+            exit 1
+          fi
+          echo "$PCB_SHA256  $(ls hardware/*.step)" | sha256sum --check
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: enclosure/uv.lock
+
+      - name: Sync dependencies
+        run: uv sync --frozen
+
+      # 只读 PCB，不做建模：4 个安装孔 / 2 个 MX 轴 / USB-C 空腔 / 麦克风声孔
+      # 等锚点与 EXPECT 表比对，容差 0.02 mm。PCB 改版会在这里先炸。
+      - name: Validate PCB anchors
+        run: uv run pcb_model.py
+
+      # 建模 + 导出 STEP/STL + 干涉/公差/壁厚/拓扑自检，自检不过 exit 1
+      - name: Build enclosure + self-checks
+        run: uv run enclosure.py
+
+      - name: Render previews
+        run: uv run render.py
+
+      - name: Job summary
+        if: always()
+        working-directory: enclosure
+        run: |
+          {
+            echo "### Enclosure build"
+            if [ -f output/pcb_report.json ]; then
+              echo "#### PCB report"
+              echo '```json'
+              head -40 output/pcb_report.json
+              echo '```'
+            fi
+            echo "#### Outputs"
+            if ls output/* >/dev/null 2>&1; then
+              echo "| file | size |"
+              echo "| --- | --- |"
+              for f in output/*; do
+                echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"
+              done
+            else
+              echo "_no files produced_"
+            fi
+            if ls render/*.png >/dev/null 2>&1; then
+              echo "#### Previews"
+              for f in render/*.png; do
+                echo "- \`$(basename "$f")\` ($(du -h "$f" | cut -f1))"
+              done
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload printable files + previews
+        uses: actions/upload-artifact@v7
+        with:
+          name: kinecho-enclosure-${{ github.run_number }}
+          path: |
+            enclosure/output/Base.step
+            enclosure/output/Lid.step
+            enclosure/output/Base.stl
+            enclosure/output/Lid.stl
+            enclosure/output/Base_lowres.stl
+            enclosure/output/Lid_lowres.stl
+            enclosure/output/pcb_report.json
+            enclosure/render/*.png
+          if-no-files-found: error
+          retention-days: 90

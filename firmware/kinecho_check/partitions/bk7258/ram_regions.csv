@@ -1,0 +1,20 @@
+# please read doc: https://docs.bekencorp.com/arminodoc/bk_avdk_smp/smp_doc/bk7258/zh_CN/v3.1.1/developer-guide/config_tools/bk_config_ram_regions.html
+# SRAM base addr is 0x28000000, capacity is 640K
+# PSRAM base addr is 0x60000000
+# 本模组实测 16 MB PSRAM（原来写 8M 会打印 "psram type(16MB) not match ..."）
+PSRAM_CAPCAITY_SIZE=16M
+#Name,                   Type,     Offset,     Size
+AP_SPINLOCK,             SRAM, 0x28000000, 0x010000
+AP_RAM,                  SRAM,           , 0x054000
+CP_RAM,                  SRAM,           , 0x03b700
+PWR_MNG,                 SRAM,           , 0x000100
+SWAP,                    SRAM,           , 0x000800
+# 本项目不用摄像头/视频/显示，把这三个 slab 压到最小，腾出来给 AP_PSRAM_HEAP：
+# KinEcho 要 1.25 MB 录音 + 0.64 MB WAV + 2 MB 下载 = 约 3.9 MB
+PSRAM_MEM_SLAB_USER,     PSRAM, 0x60000000, 0x019000
+PSRAM_MEM_SLAB_AUDIO,    PSRAM,           , 0x019000
+PSRAM_MEM_SLAB_ENCODE,   PSRAM,           , 0x020000
+PSRAM_MEM_SLAB_DISPLAY,  PSRAM,           , 0x020000
+CP_PSRAM_HEAP,           PSRAM,           , 0x020000
+AP_PSRAM_HEAP,           PSRAM,           , 0x500000
+AP_PSRAM_SECTION,        PSRAM,           , 0x040000
