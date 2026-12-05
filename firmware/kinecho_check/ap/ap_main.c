@@ -22,6 +22,7 @@
 #include "kinecho_config.h"
 #include "ke_config.h"
 #include "ke_cli.h"
+#include "ke_log.h"
 #include "ke_setup.h"
 #include "ke_led.h"
 #include "ke_keys.h"
@@ -59,7 +60,7 @@ static uint32_t s_k2_press_ms;
  * 否则按下那一刻就会把自己的播放判成"被打断" */
 static bool s_play_ignore_key2;
 
-/* 双键同时按住的起始时刻（0 = 没在按）；用于进配网模式 */
+/* 双键同时按住的起始时刻（0 = 没在按）；用于进蓝牙配置模式 */
 static uint32_t s_both_since;
 
 static volatile bool s_play_cut_by_key2;
@@ -180,7 +181,7 @@ static void do_claim(const char *code)
 	refresh_idle_led();
 }
 
-/* ---------------------------------------------------------------- 配网 */
+/* ---------------------------------------------------------------- 蓝牙配置 */
 
 /* 进配网模式并等它结束；回来后把网络状态重新拉一遍 */
 static void enter_setup(void)
@@ -188,11 +189,11 @@ static void enter_setup(void)
 	s_k2_waiting = false;
 	s_play_ignore_key2 = false;
 
-	KE_LOG("进入配网模式（同时按住两个键 5 秒触发）\r\n");
+	KE_LOG("进入蓝牙配置模式（同时按住两个键 5 秒触发）\r\n");
 	ke_led_set_state(KE_LED_SETUP);
 	ke_voice_say(KE_VOICE_SETUP, abort_on_any_key);
 	int rc = ke_setup_run();
-	KE_LOG("配网结束 rc=%d\r\n", rc);
+	KE_LOG("蓝牙配置结束 rc=%d\r\n", rc);
 
 	/* Wi-Fi/令牌可能变了，按新配置重走一次；连上后再把结果说出来 */
 	if (ke_config()->ssid[0]) {
@@ -206,7 +207,7 @@ static void enter_setup(void)
 			ke_voice_say(KE_VOICE_SAY, abort_on_any_key);   /* 滴声后说话的引导 */
 		}
 		s_newest_id = ke_api_latest_id();
-		KE_LOG("配网后已就绪：最新下行留言 #%d\r\n", s_newest_id);
+		KE_LOG("蓝牙配置后已就绪：最新下行留言 #%d\r\n", s_newest_id);
 	} else if (ke_config()->ssid[0]) {
 		ke_voice_say(net ? KE_VOICE_NET_OK : KE_VOICE_NET_FAIL, abort_on_any_key);
 	}
@@ -215,7 +216,7 @@ static void enter_setup(void)
 
 /* ---------------------------------------------------------------- 录音上传 */
 
-/* 录音；返回 true 表示用户要进配网（双键长按）而不是说话 */
+/* 录音；返回 true 表示用户要进蓝牙配置（双键长按）而不是说话 */
 static bool on_key1_pressed(void)
 {
 	KE_LOG("KEY1 按下，开始录音\r\n");
@@ -229,7 +230,7 @@ static bool on_key1_pressed(void)
 
 	int n = ke_audio_record(s_rec_pcm, KE_REC_MAX_SAMPLES);
 	if (n == KE_REC_SETUP) {
-		KE_LOG("放弃这段录音，进配网模式\r\n");
+		KE_LOG("放弃这段录音，进蓝牙配置模式\r\n");
 		return true;
 	}
 	int ms = n * 1000 / KE_MIC_RATE;
@@ -522,7 +523,7 @@ static void app_task(void *arg)
 	while (1) {
 		ke_keys_poll();
 
-		/* 双键同时按住 ≥ 5 秒 → 配网模式。
+		/* 双键同时按住 ≥ 5 秒 → 蓝牙配置模式。
 		 * 放在最前面（包括“还没配对”之前）：如果设备本来就没配好，
 		 * 那这个手势就是用户唯一的入口。录音中那个路径在 ke_audio_record
 		 * 里检测（因为按键会把主循环卡在录音里）。 */
@@ -554,7 +555,7 @@ static void app_task(void *arg)
 			ke_led_set_state(KE_LED_SETUP);
 			if (!told) {
 				told = true;
-				KE_LOG("还没配对：同时按住两个键 5 秒进配网，"
+				KE_LOG("还没配对：同时按住两个键 5 秒进蓝牙配置，"
 				       "或串口输 `kinecho claim <配对码>`\r\n");
 				ke_config_log();
 				ke_voice_say(KE_VOICE_UNPAIRED, abort_on_any_key);
@@ -681,11 +682,16 @@ int main(void)
 
 	/* 配置必须在用网之前读：easyflash 在 bk_init() 里已经初始化好了 */
 	ke_config_init();
+	ke_log_init();
 	ke_cli_init();
 
 	ke_led_init();
 	ke_keys_init();
 	ke_audio_init();
+
+	/* 亮度/音量是 App 通过蓝牙配置的持久参数，开机就按配置生效 */
+	ke_led_set_brightness(ke_config_led());
+	ke_audio_set_volume(ke_config_volume());
 
 	beken_thread_t th = NULL;
 	rtos_create_thread(&th, BEKEN_DEFAULT_WORKER_PRIORITY, "ke_led",

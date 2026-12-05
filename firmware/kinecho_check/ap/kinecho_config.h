@@ -17,6 +17,8 @@
  */
 #pragma once
 
+#include "ke_log.h"   /* KE_LOG 走 ke_log_printf，见文件末尾 */
+
 /* ---------------------------------------------------------------- 本地私密配置 */
 #if defined(__has_include)
 #  if __has_include("ke_local.h")
@@ -78,4 +80,6 @@
 #define KE_MAX_QUEUE          8         /* 本地最多记住多少条待播留言 */
 
 /* ---------------------------------------------------------------- 调试 */
-#define KE_LOG(...)           BK_LOGI("KINE", __VA_ARGS__)
+/* 日志走 ke_log：串口 + 蓝牙双出口，等级可在 App 里调（见 ke_log.h）。
+ * 全部走 INFO 级；以后要分级别再用 KE_LOGE / KE_LOGW。 */
+#define KE_LOG(...)           ke_log_printf(KE_LOG_INFO, __VA_ARGS__)

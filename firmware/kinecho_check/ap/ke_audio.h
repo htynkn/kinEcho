@@ -46,5 +46,12 @@ void ke_audio_beep(ke_beep_t kind);
  * 但没有峰值归一化（素材在生成时已经归一）。abort_cb 返回 true 时立刻停。 */
 int ke_audio_play_pcm16(const int16_t *pcm, uint32_t frames, int (*abort_cb)(void));
 
+/* 播放音量（0-100，立即生效）。0 = 静音，100 = 原始电平。
+ * 在 I2S 输出口统一缩放，所以留言、提示音、语音播报一起变。 */
+void ke_audio_set_volume(int pct);
+
+/* 当前音量（0-100） */
+int ke_audio_volume(void);
+
 /* 想让功放省电时调（播放/提示音之外保持关闭） */
 void ke_audio_amp_off(void);

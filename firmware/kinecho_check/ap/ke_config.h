@@ -21,7 +21,12 @@
 #include <stdint.h>
 
 #define KE_CFG_MAGIC      0x4B454346u   /* "KECF" */
-#define KE_CFG_VERSION    1
+#define KE_CFG_VERSION    2             /* v2：新增 volume / led 两个字节 */
+#define KE_CFG_VERSION_V1 1
+
+/* 默认音量/灯亮度（百分数）。0 = 静音/全灭，改完立即生效并落盘。 */
+#define KE_CFG_DEF_VOLUME 70
+#define KE_CFG_DEF_LED    80
 
 #define KE_CFG_HOST_LEN   64
 #define KE_CFG_IP_LEN     16
@@ -45,6 +50,10 @@ typedef struct {
 	char     token[KE_CFG_TOK_LEN];      /* 配对后拿到的 per-device token */
 	char     ssid[KE_CFG_SSID_LEN];
 	char     pass[KE_CFG_PASS_LEN];
+
+	/* v2 新增，放在末尾：v1 的 blob 字节偏移完全不变，可以直接迁移 */
+	uint8_t  volume;                     /* 0-100 播放音量 */
+	uint8_t  led;                        /* 0-100 灯亮度 */
 } ke_cfg_t;
 
 /* 从 easyflash 读取；没有/坏了就用编译期默认值。必须在 bk_init() 之后调用。 */
@@ -64,6 +73,12 @@ bool ke_config_set_device(const char *id);
 bool ke_config_set_wifi(const char *ssid, const char *pass);
 bool ke_config_set_tls(bool on);
 bool ke_config_set_token(const char *token);
+
+/* 音量 / 灯亮度（0-100）。只改内存，和别的 setter 一样要 save 才落盘。 */
+bool ke_config_set_volume(int pct);
+bool ke_config_set_led(int pct);
+int  ke_config_volume(void);
+int  ke_config_led(void);
 
 /* 写入 easyflash；返回 false 表示写失败（flash 坏/分区不够） */
 bool ke_config_save(void);

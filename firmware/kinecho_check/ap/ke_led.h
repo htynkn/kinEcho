@@ -48,6 +48,10 @@ void ke_led_init(void);
 /* 切换状态（可从任意任务调用，只写一个 volatile 变量） */
 void ke_led_set_state(ke_led_state_t st);
 
+/* 亮度（0-100，立即生效）：所有灯效按这个比例缩放，0 = 全灭 */
+void ke_led_set_brightness(int pct);
+int  ke_led_brightness(void);
+
 /* 单次闪烁反馈，之后自动回到当前状态（网络收发不改灯，出错只闪一次，不连续闪） */
 void ke_led_flash_green(void);
 void ke_led_flash_red(void);

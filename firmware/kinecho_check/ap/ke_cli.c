@@ -11,6 +11,9 @@
 
 #include "kinecho_config.h"
 #include "ke_config.h"
+#include "ke_audio.h"
+#include "ke_led.h"
+#include "ke_log.h"
 #include "ke_cli.h"
 
 #define TAG "KE-CLI"
@@ -34,7 +37,10 @@ static void cmd_help(void)
 	BK_LOGI(TAG, "  kinecho device <名字>             设备名（配对时上报）\r\n");
 	BK_LOGI(TAG, "  kinecho tls on|off               https\r\n");
 	BK_LOGI(TAG, "  kinecho ca clear|<PEM>           服务器根证书（https 用）\r\n");
-	BK_LOGI(TAG, "  kinecho claim <配对码>            换设备令牌（家长网页上拿）\r\n");
+	BK_LOGI(TAG, "  kinecho claim <配对码>            换设备令牌（App 里拿）\r\n");
+	BK_LOGI(TAG, "  kinecho volume <0-100>           播放音量\r\n");
+	BK_LOGI(TAG, "  kinecho led <0-100>              灯亮度\r\n");
+	BK_LOGI(TAG, "  kinecho log <0-4>                日志等级（0 关 / 4 debug）\r\n");
 	BK_LOGI(TAG, "  kinecho reset                    清空配置，回落编译期默认值\r\n");
 }
 
@@ -179,6 +185,46 @@ static void cli_kinecho(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 		return;
 	}
 
+	if (!os_strcmp(sub, "volume")) {
+		if (argc < 3) {
+			BK_LOGI(TAG, "用法：kinecho volume <0-100>（当前 %d）\r\n", ke_config_volume());
+			return;
+		}
+		int pct = atoi(argv[2]);
+		if (!ke_config_set_volume(pct)) {
+			BK_LOGI(TAG, "只能是 0-100\r\n");
+			return;
+		}
+		ke_audio_set_volume(pct);
+		report_save(ke_config_save());
+		return;
+	}
+
+	if (!os_strcmp(sub, "led")) {
+		if (argc < 3) {
+			BK_LOGI(TAG, "用法：kinecho led <0-100>（当前 %d）\r\n", ke_config_led());
+			return;
+		}
+		int pct = atoi(argv[2]);
+		if (!ke_config_set_led(pct)) {
+			BK_LOGI(TAG, "只能是 0-100\r\n");
+			return;
+		}
+		ke_led_set_brightness(pct);
+		report_save(ke_config_save());
+		return;
+	}
+
+	if (!os_strcmp(sub, "log")) {
+		if (argc < 3) {
+			BK_LOGI(TAG, "用法：kinecho log <0-4>（当前 %s）\r\n",
+			        ke_log_level_name(ke_log_level()));
+			return;
+		}
+		ke_log_set_level(atoi(argv[2]));
+		return;
+	}
+
 	if (!os_strcmp(sub, "reset")) {
 		ke_config_reset();
 		ke_config_save();
@@ -195,7 +241,7 @@ static void cli_kinecho(char *pcWriteBuffer, int xWriteBufferLen, int argc, char
 
 #define KE_CLI_CMD_CNT (sizeof(s_kinecho_commands) / sizeof(struct cli_command))
 static const struct cli_command s_kinecho_commands[] = {
-	{ "kinecho", "kinecho {show|cfgdump|host|fallback|wifi|device|tls|claim|reset}", cli_kinecho },
+	{ "kinecho", "kinecho {show|cfgdump|host|fallback|wifi|device|tls|claim|volume|led|log|reset}", cli_kinecho },
 };
 
 void ke_cli_init(void)

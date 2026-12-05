@@ -56,6 +56,10 @@ fi
 # 代价是一个文件重编，换来“改了配置一定生效”。
 touch "$PROJ/ap/ke_config.c"
 
+# AP 侧 bluetooth.c 还在用被 #if 0 关掉的老 RF API（见 tools/sdk_patch.py 注释）。
+# SDK 不在仓库里，补丁必须每次都检查一遍；幂等，打过就跳过。
+"$HERE/sdk_patch.py" "$SDK_DIR"
+
 for chip in bk7258 bk7257; do
     if [ ! -f "$PROJ/cp/config/$chip/sub.bin" ] \
        && [ -f "$SDK_DIR/projects/app/cp/config/$chip/sub.bin" ]; then

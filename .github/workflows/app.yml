@@ -1,0 +1,63 @@
+name: App
+
+# App 两道关（只做 Android，不需要真机/Android SDK）：
+#   typecheck —— tsc --noEmit。
+#   bundle    —— expo export 打一次 JS bundle，能抓出 Metro 解析不到的文件、
+#                expo-router 路由表错误、以及只在打包时才暴露的类型/导入问题。
+#
+# 本地等价：cd app && npx tsc --noEmit && npx expo export --platform android
+
+on:
+  pull_request:
+    paths:
+      - "app/**"
+      - "tools/checks/**"
+      - ".github/workflows/app.yml"
+  push:
+    branches:
+      - main
+    paths:
+      - "app/**"
+      - ".github/workflows/app.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: 类型检查 + JS bundle
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install
+        # react-dom@19.3.1 要求 react@^19.3.1，而 Expo SDK 58 锁 react@19.3.0；
+        # 只做 Android 时这个 peer 冲突没有实际影响。
+        run: npm ci --legacy-peer-deps
+
+      - name: Typecheck
+        run: npx tsc --noEmit
+
+      - name: Bundle (android)
+        run: npx expo export --platform android --output-dir /tmp/app-export
+
+      - name: 蓝牙协议与固件一致
+        working-directory: .
+        run: python3 tools/checks/check_ble_protocol.py

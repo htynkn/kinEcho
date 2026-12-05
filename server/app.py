@@ -2,7 +2,7 @@
 
 一个域名，**两个互不相通的认证面**：
 
-    人（家长网页）  管理员口令 → HttpOnly 会话 cookie（原句只用来换一次 cookie）
+    人（家长 App）  管理员口令 → HttpOnly 会话 cookie（口令只用来换一次 cookie）
     机器（设备）    配对码 claim → per-device token（库里只存 sha256）
 
 这样做而不是共用一个口令，是因为设备令牌必须**可吊销**（服务端删一行即可）：
@@ -37,7 +37,6 @@ from urllib.parse import urlparse
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
-from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
@@ -136,7 +135,6 @@ app = FastAPI(
     redoc_url=None,
     lifespan=lifespan,
 )
-app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 
 
 # ------------------------------------------------------------------ 校验
@@ -238,12 +236,7 @@ def _poll_slot(device: str):
                 _POLL_SLOTS[device] = left
 
 
-# ------------------------------------------------------------------ 页面
-
-@app.get("/", include_in_schema=False)
-async def index() -> FileResponse:
-    return FileResponse(BASE_DIR / "static" / "index.html", media_type="text/html")
-
+# ------------------------------------------------------------------ 健康检查
 
 @app.get("/api/v1/health", include_in_schema=False)
 async def health() -> dict:
@@ -301,7 +294,7 @@ async def destroy_session(request: Request) -> JSONResponse:
 
 @app.post("/api/v1/devices/pair_code")
 async def create_pair_code(_: Session) -> dict:
-    """家长拿到一个一次性配对码，填到设备的配网页面里。"""
+    """家长在 App 里拿到一个一次性配对码，填到设备的蓝牙配置里。"""
     code = new_pair_code()
     expires = store.issue_pair_code(hash_token(normalize_pair_code(code)), PAIR_TTL_MS)
     return {"ok": True, "code": code, "expires_at": expires, "ttl_s": PAIR_TTL_MS // 1000}
@@ -485,9 +478,9 @@ async def create_message(
     direction: str = Query("down", pattern="^(up|down)$"),
     device: Optional[str] = Query(None),
 ) -> JSONResponse:
-    """家长网页上传留言。``direction=up`` 只允许设备面用，这里只收下行。"""
+    """家长 App 上传留言。``direction=up`` 只允许设备面用，这里只收下行。"""
     if direction != DIRECTION_DOWN:
-        raise HTTPException(status_code=400, detail="网页只能发 direction=down，上行请走设备接口")
+        raise HTTPException(status_code=400, detail="家长端只能发 direction=down，上行请走设备接口")
     body = await _read_wav_body(request)
     return await _store_message(DIRECTION_DOWN, _check_device(device), body)
 
@@ -514,7 +507,7 @@ async def list_messages(
 
 @app.get("/api/v1/messages/{msg_id}/audio")
 async def get_audio(msg_id: int, _: Session) -> FileResponse:
-    """浏览器 <audio> 直接播：靠同源 cookie 鉴权，URL 里不再带任何凭据。"""
+    """App 的播放器取音频：靠会话 cookie 鉴权，URL 里不带任何凭据。"""
     msg = await run_in_threadpool(store.get_message, msg_id)
     path = store.audio_path(msg_id)
     if not msg or path is None:

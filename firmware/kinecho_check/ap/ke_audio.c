@@ -46,6 +46,27 @@ static inline void i2s_put(int16_t s);
  * 之后所有放音都按实测帧率做插值重采样。 */
 static uint32_t s_hw_rate = KE_AUDIO_RATE;
 
+/* 音量（Q8）：256 = 100%。放在 i2s_put 里统一缩放，
+ * 留言/提示音/语音播报走同一条出口，不需要各自算增益。 */
+static volatile int32_t s_vol_q8 = 256;
+
+void ke_audio_set_volume(int pct)
+{
+	if (pct < 0) {
+		pct = 0;
+	}
+	if (pct > 100) {
+		pct = 100;
+	}
+	s_vol_q8 = (int32_t)(pct * 256 / 100);
+	KE_LOG("音量 -> %d%%\r\n", pct);
+}
+
+int ke_audio_volume(void)
+{
+	return (int)(s_vol_q8 * 100 / 256);
+}
+
 static void calibrate_playback_rate(void)
 {
 	const int N = KE_AUDIO_RATE;        /* 16000 帧，硬件若真是 16k 就该用 1000 ms */
@@ -71,6 +92,8 @@ static void calibrate_playback_rate(void)
 
 static inline void i2s_put(int16_t s)
 {
+	/* 音量在最后一个环节统一缩放：0 不受影响（静音/校准走这里） */
+	s = (int16_t)(((int32_t)s * s_vol_q8) >> 8);
 	/* 实测：16 bit 样点写低半字、左右声道各写一次才有声音（probes/7、8） */
 	uint32_t d = (uint32_t)(uint16_t)s;
 	uint32_t ready = 0, guard = 0;

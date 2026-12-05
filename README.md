@@ -122,7 +122,8 @@
 | Workflow | 查什么 | 本地等价 |
 |---|---|---|
 | **Server** | 双认证面 / 配对码一次性 / 令牌归属 / 限速 / 吊销 / 留存 / CSRF（pytest，3.11 + 3.12）；另含两条契约：缺口令拒绝启动、`NO_AUTOGEN=1` 时不给口令就不启动 | `server/.venv/bin/python -m pytest server/tests -q` |
-| **Firmware · static** | 配网页：从 C 字面量还原 HTML → 标签闭合 + 表单字段 + `node --check`；内置 TLS 信任锚：PEM 可解析 + SHA-256 与钉住值一致；公开配置里没有写死 Wi-Fi/地址/令牌 | `python3 tools/checks/check_portal.py` 等 |
+| **Firmware · static** | 蓝牙协议一致性（固件 GATT 的 UUID/命令/状态 ↔ `app/src/ble/protocol.ts`）；内置 TLS 信任锚：PEM 可解析 + SHA-256 与钉住值一致；公开配置里没有写死 Wi-Fi/地址/令牌 | `python3 tools/checks/check_ble_protocol.py` 等 |
+| **App** | `tsc --noEmit` + `expo export --platform android`（只做 Android，不需要真机） | `cd app && npx tsc --noEmit` |
 | **Firmware · build** | 真编一次 bk7258（SDK 与 arm-none-eabi 10.3 走缓存），产出 `all-app.bin` 并附上 Flash 占用 | `firmware/tools/build.sh` |
 | **Hygiene** | 私密文件没被跟踪（`ke_local.h` / `.env.local` / `certs/` / `data/`）、历史泄露过的字面量没有回来、`.gitignore` 规则真的生效；另外用 actionlint + shellcheck 校验所有 workflow | `python3 tools/checks/check_no_secrets.py` |
 | **Enclosure** | PCB 锚点校验 + 参数化建模 + 印刷件导出 | `cd enclosure && uv run enclosure.py` |

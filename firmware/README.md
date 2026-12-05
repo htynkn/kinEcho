@@ -21,14 +21,17 @@ Wi-Fi 口令、服务端地址、设备令牌都是**私密信息，不写进源
 ./tools/build.sh flash                 # 没有私密配置也能编译，设备进“待配对”状态
 python3 tools/cmd.py "kinecho wifi MyHomeWiFi 我的Wi-Fi口令"
 python3 tools/cmd.py "kinecho host kinecho.example.com 443"   # 或 192.168.1.10 8000
-python3 tools/cmd.py "kinecho claim ABCD-EFGH" --wait 10      # 配对码在手机网页“添加设备”里拿
+python3 tools/cmd.py "kinecho claim ABCD-EFGH" --wait 10      # 配对码在 App“设置 → 生成配对码”里拿
 python3 tools/cmd.py "kinecho show"
+python3 tools/cmd.py "kinecho volume 70"        # 音量 0-100（也可在 App 里拖）
+python3 tools/cmd.py "kinecho led 80"           # 灯亮度 0-100
+python3 tools/cmd.py "kinecho log 3"            # 日志等级 0 关 / 1 错误 / 2 警告 / 3 信息 / 4 调试
 ```
 
 > **串口上必须走 `ap_cmd`。** UART 接的是 CP 核的 shell，它只把 `ap_cmd <命令>`
 > 转给 AP，所以终端里直接敲 `kinecho show` 会得到 `cmd NOT found: kinecho.`。
 > 正确写法是 `ap_cmd kinecho show`；`tools/cmd.py` 会自动补这个前缀。
-> 配网/配对出问题先用 `python3 tools/cmd.py "kinecho cfgdump"` 看 flash 里到底存了什么。
+> 蓝牙配置/配对出问题先用 `python3 tools/cmd.py "kinecho cfgdump"` 看 flash 里到底存了什么。
 
 **B. 编译期兜底** —— 首次烧板不想每次配，就把模板复制成不入库的 `ke_local.h`：
 
@@ -37,34 +40,42 @@ cp ap/ke_local.h.example ap/ke_local.h   # 已在 .gitignore 里
 # 填 KE_WIFI_SSID / KE_SERVER_HOST …（只填需要的）；令牌建议留空，用 claim 拿
 ```
 
-**C. 配网页（真正无屏可用的那一套）** —— 两键同时按住 5 秒：
+**C. 蓝牙配置（真正无屏可用的那一套）** —— 两键同时按住 5 秒
+（蓝牙只做配置；语音上传/长轮询/播放回执仍然走 Wi-Fi）：
 
 ```
-[t0] LED 琥珀三闪，设备开开放热点 KinEcho-Setup（DHCP 默认 192.168.188.x）
-[t1] 手机连热点 → 浏览器打开 http://192.168.188.1/
-[t2] 填四项：Wi-Fi 名称/密码、服务端地址 https://你的域名、配对码（网页“添加设备”拿）
-     自建 CA 的话再多选一项：服务器根证书（PEM）
-[t3] 页面直接显示连接/配对结果；成功则 8 秒后关热点、进待机
-     失败会整体回滚到原配置，改一下重试即可
+[t0] LED 琥珀三闪 + 两声提示音，设备开始广播 KinEcho-XXX（XXX 由 MAC 算出，一台设备固定）
+[t1] 手机 App「蓝牙配置」页扫到它 → 连上（手机不用离开原来的 Wi-Fi）
+[t2] App 里填：Wi-Fi 名称/密码、服务端地址 https://你的域名、配对码（App“设置”里生成）
+     同一页还能拖音量、灯亮度、日志等级，并实时看设备日志
+[t3] 点「应用配置」：设备连 Wi-Fi → claim 拿令牌 → 写 flash
+     成功：STATE 通知“配置完成”，5 秒后自动退出配置模式
+     失败：整体回滚到原配置，App 上直接显示原因（Wi-Fi 密码不对 / 配对码过期 / 地址格式错）
 ```
 
-失败原因会写清楚（Wi-Fi 不对 / 配对码过期 / 地址格式错 / 服务端不通）。
-5 分钟没配完，或按一下任意键，都会关热点回到正常模式。
+蓝牙协议（服务 0xFE00、各特征值、命令帧格式）见 [`../docs/protocol.md`](../docs/protocol.md) §4.4。
+5 分钟没配完，或按一下任意键，都会关广播回到正常模式。
 
 优先级：easyflash 配置区 > `ke_local.h` > 空默认值。
 两者都没有时设备仍能启动（不是砖），只是拒工作等配（琥珀三闪 + 串口提示）。
 
 非敏感的东西（引脚、⾳频参数、超时）在 `ap/kinecho_config.h`，可以随便改。
 
-### 0.2 开 Wi-Fi 时踩到的两个 SDK 坑（配置里已经处理）
+### 0.2 同时开 Wi-Fi + BLE 踩到的 SDK 坑（`tools/sdk_patch.py` 已处理）
 
-1. **Wi-Fi + 蓝牙不能同时开。**
-   `CONFIG_WIFI_ENABLE=1` 会让 `ap/components/bk_bluetooth/soc/bk7236/bluetooth.c`
-   的 `bt_rf_pll_ctrl_wrapper()` 去引用被 `#if 0` 掉的一批宏/函数，直接编译失败。
-   本项目不用蓝牙，所以在 `ap/config/bk7258_ap/config` 里把
-   `BLUETOOTH_AP` / `BLUETOOTH_HOST_ONLY` / `BLE` / `*_AT_ENABLE` 全部关掉。
+**AP 侧 `bk_bluetooth/soc/bk7236/bluetooth.c` 还在用被 `#if 0` 关掉的老 RF API。**
+`CONFIG_WIFI_ENABLE=1` 时 `bt_rf_pll_ctrl_wrapper()` 会引用 `rf_pll_ctrl()` 和
+`CMD_RF_WIFIPLL_HOLD_BIT_SET` 这些"只在 CP 侧存在"的符号，直接编译/链接失败；
+另外 `evm_stop_bypass_mac()` / `rs_deinit()` 也是 CP 侧产测函数。
 
-2. **AP 侧 lwip 缺两个符号。**
+AP 侧只是 HCI over IPC 的 host，RF 仲裁本来就该由 CP 做，所以这三处保持 no-op
+是正确语义。SDK 不在本仓库里，补丁由 `tools/build.sh` 在编译前调用
+`tools/sdk_patch.py` 打到 SDK 树上（幂等，打过就跳过）。
+
+CP 侧本来就是 `CONFIG_BLUETOOTH=y` + `CONFIG_BLE=y` + `CONFIG_WIFI_ENABLE=y`，
+BLE controller 和 Wi-Fi 的共存由 CP 负责，不需要额外配置。
+
+1. **AP 侧 lwip 缺两个符号。**
    `ap/components/lwip_intf_v2_1/.../port/net.c` 与 `src/core/ipv4/dhcp.c`
    在 `CONFIG_WIFI_ENABLE` 下会引用 `wifi_netif_notify_sta_disconnect()` 和
    `wifi_netif_call_status_cb_when_sta_dhcp_timeout()`，而这两支**只有 CP 侧实现**
@@ -94,14 +105,19 @@ cp ap/ke_local.h.example ap/ke_local.h   # 已在 .gitignore 里
 |---|---|
 | 开机有 Wi-Fi 配置 | 正在连接网络 |
 | 连上 / 没连上 | 网络已连接 / 网络连不上，正在重试 |
-| 两键 5 s | 进入配网模式，请用手机连接小伴音盒 |
-| 配对成功 | 配对成功（配网页路径补一句“请在滴声后说话”） |
+| 两键 5 s | 进入蓝牙配置模式，请打开小伴音盒 App |
+| 配对成功 | 配对成功（蓝牙配置路径补一句“请在滴声后说话”） |
 | 开机未配对 | 还没有配对，请同时按住两个按键五秒 |
 | 收到新留言 | 你有一条新消息 |
 | 开机就绪（已配对） | 按住左边按键说话，拍一下右边按键收听 |
 | 上传成功 / 失败 | 消息已经发送 / 发送失败，请再说一次 |
 | 录音时没网 | 网络还没连上，请稍后再试 |
 | 按下 KEY1 | 单短“滴”（提示语里说的就是它） |
+
+> 改了文案要重新生成素材：`pip install edge-tts` + `ffmpeg`，然后 `./tools/gen_voice.py`。
+> 仓库里入库的是生成好的 `ke_voice_data.c`；本次只把 `SETUP` 的文案改成
+> “进入蓝牙配置模式，请打开小伴音盒应用”，音频素材没重新生成（本机没装 edge-tts），
+> 所以现在板上播的还是旧台词。
 
 素材不是手录的：`firmware/tools/gen_voice.py` 用 edge-tts 合成中文（`zh-CN-XiaoxiaoNeural`），
 ffmpeg 转 16 kHz 单声道、去首尾静音、峰值归一化，再编成 4 bit IMA ADPCM。
@@ -123,7 +139,7 @@ KE-AUD i2s init = 0
 KE-AUD dmic init=0 start=0 cfg=0x0001bb29
 KE-KEY keys init: KEY1=P3 KEY2=P4
 KE-VOICE 语音提示就绪：12 句，解码缓冲 108 KB
-KINE 还没配对：同时按住两个键 5 秒进配网，或串口输 `ap_cmd kinecho claim <配对码>`
+KINE 还没配对：同时按住两个键 5 秒进蓝牙配置，或串口输 `ap_cmd kinecho claim <配对码>`
 （此时会有语音：“还没有配对，请同时按住两个按键五秒”）
 
 # 串口配好之后重启：

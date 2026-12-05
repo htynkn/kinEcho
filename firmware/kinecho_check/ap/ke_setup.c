@@ -1,13 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
+/*
+ * 蓝牙配置模式（无屏设备的"设置界面"）
+ *
+ * 触发：同时按住两个键 ≥ KE_SETUP_HOLD_MS（录音中也可以，会放弃这段录音）。
+ * 过程：
+ *   1. 起 BLE 从机（广播名 KinEcho，服务 0xFE00），LED 琥珀三闪 + 提示音
+ *   2. 手机 App 连上后：读 INFO 看当前配置、读 STATE 看状态、订阅 LOG 看日志
+ *   3. App 依次写 Wi-Fi / 服务端地址 / 配对码 / 音量 / 灯亮度，最后写 APPLY
+ *   4. 这里负责：改配置 → 连 Wi-Fi → /devices/claim 拿令牌 → 存 easyflash
+ *      每一步的状态和失败原因都通过 STATE 通知 + RESULT 文本回给 App
+ *   5. 成功后停 5 秒（让 App 读完结果）退出；超时或按任意键也能退出
+ *
+ * 失败**整体回滚**：这是无屏设备，留下半套配置（新 Wi-Fi + 旧令牌）时
+ * 用户没法从设备上看出来，只能拆机烧录。
+ *
+ * 为什么不再开热点：手机配网时要切走 Wi-Fi、手动记 192.168.188.1、
+ * 还得在浏览器里填表；蓝牙不需要手机离开原来的网络，也能顺手把日志带出来。
+ */
 #include "bk_private/bk_init.h"
 #include <components/system.h>
 #include <os/os.h>
 #include <os/mem.h>
 #include <os/str.h>
 #include <stdlib.h>
-
-#include <modules/wifi.h>
-#include <components/netif.h>
 
 #include "kinecho_config.h"
 #include "ke_config.h"
@@ -16,76 +31,24 @@
 #include "ke_audio.h"
 #include "ke_keys.h"
 #include "ke_led.h"
-#include "ke_web.h"
+#include "ke_log.h"
+#include "ke_ble.h"
 #include "ke_setup.h"
 
 #define TAG "KE-SETUP"
 
-#define KE_AP_SSID            "KinEcho-Setup"
-#define KE_AP_IP              "192.168.188.1"   /* 与 SDK 内置 DHCP 的网段保持一致 */
-#define KE_AP_MASK            "255.255.255.0"
-
-#define KE_SETUP_TIMEOUT_MS   (5 * 60 * 1000)   /* 配网模式最长 5 分钟 */
-#define KE_SETUP_OK_DWELL_MS  8000              /* 成功后留 8 秒让页面显示结果 */
-#define KE_SETUP_APPLY_GRACE  400               /* 让 /save 的响应先发出去，再抢射频 */
+#define KE_SETUP_TIMEOUT_MS   (5 * 60 * 1000)   /* 配置模式最长 5 分钟 */
+#define KE_SETUP_OK_DWELL_MS  5000              /* 成功后留 5 秒让 App 读完结果 */
 #define KE_SETUP_WIFI_WAIT_MS 20000
 
-/*
- * lwip 在 AP 起来时会把默认 netif 切成 AP（port/net.c: ap_set_default_netif），
- * 之后所有**外发**流量都从热点接口出去，claim 就永远发不到服务器。
- * 这个函数在 SDK 里没有头文件声明，但符号是全局的。
- */
-extern void sta_set_default_netif(void);
-
-/* ---------------------------------------------------------------- softap */
-
-static bool softap_start(void)
-{
-	netif_ip4_config_t ip4 = {0};
-	os_strcpy(ip4.ip, KE_AP_IP);
-	os_strcpy(ip4.mask, KE_AP_MASK);
-	os_strcpy(ip4.gateway, KE_AP_IP);
-	os_strcpy(ip4.dns, KE_AP_IP);
-	bk_err_t rc = bk_netif_set_ip4_config(NETIF_IF_AP, &ip4);
-	if (rc != BK_OK) {
-		KE_LOG("设 AP IP 失败：%d\r\n", rc);
-	}
-
-	wifi_ap_config_t ap = WIFI_DEFAULT_AP_CONFIG();
-	os_strcpy(ap.ssid, KE_AP_SSID);
-	ap.password[0] = '\0';
-	ap.security = WIFI_SECURITY_NONE;   /* 开放网络：手机不用输密码就能连 */
-	ap.channel = 0;                     /* 0 = 自动选信道（随后随 STA 信道一起走） */
-	ap.max_con = 2;
-	ap.hidden = 0;
-
-	rc = bk_wifi_ap_set_config(&ap);
-	if (rc != BK_OK) {
-		KE_LOG("ap_set_config 失败：%d\r\n", rc);
-		return false;
-	}
-	rc = bk_wifi_ap_start();
-	if (rc != BK_OK) {
-		KE_LOG("ap_start 失败：%d\r\n", rc);
-		return false;
-	}
-
-	netif_ip4_config_t now = {0};
-	if (bk_netif_get_ip4_config(NETIF_IF_AP, &now) == BK_OK) {
-		KE_LOG("配网热点已开：SSID=%s  地址=http://%s/\r\n", KE_AP_SSID, now.ip);
-	} else {
-		KE_LOG("配网热点已开：SSID=%s  地址=http://%s/\r\n", KE_AP_SSID, KE_AP_IP);
-	}
-	return true;
-}
-
-static void softap_stop(void)
-{
-	bk_wifi_ap_stop();
-	/* AP 停了要把默认出口拉回 STA，否则后面的录音上传/长轮询会发不出去 */
-	sta_set_default_netif();
-	KE_LOG("配网热点已关\r\n");
-}
+/* App 暂存区：APPLY 之前只改内存，不写 flash */
+static char s_ssid[KE_CFG_SSID_LEN];
+static char s_pass[KE_CFG_PASS_LEN];
+static char s_url[96];
+static char s_code[16];
+static bool s_have_wifi;
+static bool s_have_url;
+static bool s_have_code;
 
 /* ---------------------------------------------------------------- 地址 */
 
@@ -131,81 +94,228 @@ static bool parse_url(const char *url, bool *tls, char *host, int cap, int *port
 	return true;
 }
 
-/* ---------------------------------------------------------------- 应用 */
+/* ---------------------------------------------------------------- 单条命令 */
 
-static int apply_form(const ke_form_t *f, const char *ca_pem, char *err, int cap)
+static void stage_defaults(void)
+{
+	const ke_cfg_t *c = ke_config();
+	os_strcpy(s_ssid, c->ssid);
+	os_strcpy(s_pass, c->pass);
+	os_snprintf(s_url, sizeof(s_url), "%s://%s:%u",
+	            c->tls ? "https" : "http", c->host, (unsigned)c->port);
+	s_code[0] = '\0';
+	s_have_wifi = false;
+	s_have_url = false;
+	s_have_code = false;
+}
+
+/* 返回 0 = 成功；<0 = 失败（已写好 RESULT 并通知过 App） */
+static int apply(void)
 {
 	bool tls = false;
 	char host[KE_CFG_HOST_LEN];
 	int port = 0;
 
-	if (!parse_url(f->url, &tls, host, sizeof(host), &port)) {
-		os_snprintf(err, cap, "服务端地址格式不对，应该像 https://你的域名 或 http://192.168.1.10:8000");
-		return -1;
-	}
-	if (!f->ssid[0]) {
-		os_snprintf(err, cap, "Wi-Fi 名称不能为空");
-		return -1;
-	}
-
-	/* 根证书要先落盘：紧接着的 TLS 握手就要用它。
-	 * 上传了就是"私有 CA 模式"，之后不再信任公网根。 */
-	if (ca_pem) {
-		if (!ke_config_set_ca(ca_pem)) {
-			os_snprintf(err, cap, "根证书保存失败（不是 PEM 或太长）");
+	if (s_have_url || !ke_config()->host[0]) {
+		if (!parse_url(s_url, &tls, host, sizeof(host), &port)) {
+			ke_ble_set_result("服务端地址格式不对，应该像 https://你的域名 或 http://192.168.1.10:8000");
+			ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_BAD_ARG);
 			return -1;
 		}
+	}
+	if ((s_have_wifi && !s_ssid[0]) || (!s_have_wifi && !ke_config()->ssid[0])) {
+		ke_ble_set_result("Wi-Fi 名称不能为空");
+		ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_BAD_ARG);
+		return -1;
 	}
 
 	/* 先备份：任何一步失败都整体回滚，不留半套配置 */
 	ke_cfg_t backup;
 	ke_config_snapshot(&backup);
 
-	ke_config_set_wifi(f->ssid, f->pass);
-	ke_config_set_host(host, port);
-	ke_config_set_tls(tls);
+	if (s_have_wifi) {
+		ke_config_set_wifi(s_ssid, s_pass);
+	}
+	if (s_have_url) {
+		ke_config_set_host(host, port);
+		ke_config_set_tls(tls);
+	}
 
+	ke_ble_set_result("正在连接 Wi-Fi…");
+	ke_ble_state(KE_BLE_ST_CONNECTING, KE_BLE_ERR_NONE);
 	ke_net_wifi_reconfigure();
-	ke_web_set_state(KE_SETUP_CONNECTING, "正在连接 Wi-Fi…");
 	if (!ke_net_wifi_connect(KE_SETUP_WIFI_WAIT_MS)) {
 		ke_config_restore(&backup);
-		os_snprintf(err, cap, "连不上 Wi-Fi「%s」：名称或密码不对，也可能是 5GHz 信号太弱", f->ssid);
+		ke_net_wifi_reconfigure();
+		ke_ble_set_result("连不上 Wi-Fi「%s」：名称或密码不对，也可能是 5GHz 信号太弱",
+		                  ke_config()->ssid);
+		ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_WIFI);
 		return -1;
 	}
+	ke_ble_state(KE_BLE_ST_WIFI_OK, KE_BLE_ERR_NONE);
 
-	ke_web_set_state(KE_SETUP_CONNECTING, "Wi-Fi 已连上，正在向服务器配对…");
+	if (s_have_code) {
+		ke_ble_set_result("Wi-Fi 已连上，正在向服务器配对…");
+		ke_ble_state(KE_BLE_ST_CLAIMING, KE_BLE_ERR_NONE);
 
-	/* AP 还在时默认出口是热点，必须先切回 STA 再发请求 */
-	sta_set_default_netif();
-
-	char token[KE_CFG_TOK_LEN];
-	if (ke_api_claim(f->code, token, sizeof(token)) != 0) {
+		char token[KE_CFG_TOK_LEN];
+		if (ke_api_claim(s_code, token, sizeof(token)) != 0) {
+			ke_config_restore(&backup);
+			ke_net_wifi_reconfigure();
+			ke_ble_set_result("配对失败：配对码过期/用过，或服务端地址不对（%s:%d）",
+			                  ke_config()->host, (unsigned)ke_config()->port);
+			ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_CLAIM);
+			return -1;
+		}
+		ke_config_set_token(token);
+	} else if (!ke_config_claimed()) {
 		ke_config_restore(&backup);
-		os_snprintf(err, cap, "配对失败：配对码过期/用过，或服务端地址不对（%s:%d）", host, port);
+		ke_net_wifi_reconfigure();
+		ke_ble_set_result("还没配对：请在 App 里填服务端给的配对码");
+		ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_NO_CODE);
 		return -1;
 	}
 
-	ke_config_set_token(token);
 	if (!ke_config_save()) {
-		os_snprintf(err, cap, "配对成功但配置写不进 flash，请检查分区表");
+		ke_ble_set_result("配置写不进 flash，请检查分区表");
+		ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_SAVE);
 		return -1;
 	}
+
+	ke_ble_set_result("配置已保存，设备已就绪");
+	ke_ble_state(KE_BLE_ST_DONE, KE_BLE_ERR_NONE);
 	return 0;
+}
+
+/* 处理一条手机下发的命令；返回 true 表示已经 APPLY 成功 */
+static bool handle_req(const ke_ble_req_t *req)
+{
+	bool ok = false;
+
+	switch (req->op) {
+	case KE_BLE_OP_SET_WIFI: {
+		if (!req->ssid[0] || os_strlen(req->ssid) >= sizeof(s_ssid)
+		    || os_strlen(req->pass) >= sizeof(s_pass)) {
+			ke_ble_set_result("Wi-Fi 名称太长或为空");
+			ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_BAD_ARG);
+			break;
+		}
+		/* 只放暂存区：APPLY 之前不碰配置，避免留下"半套配置" */
+		os_strcpy(s_ssid, req->ssid);
+		os_strcpy(s_pass, req->pass);
+		s_have_wifi = true;
+		ke_ble_set_result("Wi-Fi 已收到：%s", s_ssid);
+		ke_ble_state(KE_BLE_ST_IDLE, KE_BLE_ERR_NONE);
+		break;
+	}
+	case KE_BLE_OP_SET_SERVER: {
+		bool tls = false;
+		char host[KE_CFG_HOST_LEN];
+		int port = 0;
+		if (!parse_url(req->url, &tls, host, sizeof(host), &port)) {
+			ke_ble_set_result("服务端地址格式不对，应该像 https://你的域名");
+			ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_BAD_ARG);
+			break;
+		}
+		os_strcpy(s_url, req->url);
+		s_have_url = true;
+		ke_ble_set_result("服务端已收到：%s", s_url);
+		ke_ble_state(KE_BLE_ST_IDLE, KE_BLE_ERR_NONE);
+		break;
+	}
+	case KE_BLE_OP_SET_CODE: {
+		os_strcpy(s_code, req->code);
+		s_have_code = true;
+		ke_ble_set_result("配对码已收到");
+		ke_ble_state(KE_BLE_ST_IDLE, KE_BLE_ERR_NONE);
+		break;
+	}
+	case KE_BLE_OP_SET_VOLUME: {
+		if (!ke_config_set_volume(req->value)) {
+			ke_ble_set_result("音量只能是 0-100");
+			ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_BAD_ARG);
+			break;
+		}
+		ke_audio_set_volume(req->value);
+		ke_config_save();
+		ke_ble_set_result("音量 %d%%", req->value);
+		ke_ble_state(KE_BLE_ST_IDLE, KE_BLE_ERR_NONE);
+		break;
+	}
+	case KE_BLE_OP_SET_LED: {
+		if (!ke_config_set_led(req->value)) {
+			ke_ble_set_result("灯亮度只能是 0-100");
+			ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_BAD_ARG);
+			break;
+		}
+		ke_led_set_brightness(req->value);
+		ke_config_save();
+		ke_ble_set_result("灯亮度 %d%%", req->value);
+		ke_ble_state(KE_BLE_ST_IDLE, KE_BLE_ERR_NONE);
+		break;
+	}
+	case KE_BLE_OP_SET_LOG: {
+		if (!ke_log_set_level(req->value)) {
+			ke_ble_set_result("日志等级只能是 0-4");
+			ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_BAD_ARG);
+			break;
+		}
+		ke_ble_set_result("日志等级：%s", ke_log_level_name(req->value));
+		ke_ble_state(KE_BLE_ST_IDLE, KE_BLE_ERR_NONE);
+		break;
+	}
+	case KE_BLE_OP_APPLY:
+		ok = (apply() == 0);
+		break;
+	case KE_BLE_OP_GET: {
+		ke_ble_set_result("Wi-Fi %s / 音量 %d%% / 灯 %d%% / 日志 %s",
+		                  ke_config()->ssid[0] ? ke_config()->ssid : "(未设置)",
+		                  ke_config_volume(), ke_config_led(),
+		                  ke_log_level_name(ke_log_level()));
+		ke_ble_state(KE_BLE_ST_IDLE, KE_BLE_ERR_NONE);
+		break;
+	}
+	case KE_BLE_OP_CLEAR: {
+		ke_config_reset();
+		ke_config_save();
+		ke_audio_set_volume(ke_config_volume());
+		ke_led_set_brightness(ke_config_led());
+		stage_defaults();
+		ke_net_wifi_reconfigure();
+		ke_ble_set_result("已清空配置，设备回到未配对状态");
+		ke_ble_state(KE_BLE_ST_CLEARED, KE_BLE_ERR_NONE);
+		break;
+	}
+	case KE_BLE_OP_REBOOT:
+		ke_ble_set_result("设备正在重启…");
+		ke_ble_state(KE_BLE_ST_IDLE, KE_BLE_ERR_NONE);
+		rtos_delay_milliseconds(200);
+		bk_reboot();
+		break;
+	default:
+		ke_ble_set_result("不认识的命令 0x%02x", req->op);
+		ke_ble_state(KE_BLE_ST_ERROR, KE_BLE_ERR_BAD_ARG);
+		break;
+	}
+	return ok;
 }
 
 /* ---------------------------------------------------------------- 主流程 */
 
 int ke_setup_run(void)
 {
-	KE_LOG("进入配网模式（%d 秒内不配就自动退出）\r\n", KE_SETUP_TIMEOUT_MS / 1000);
+	KE_LOG("进入蓝牙配置模式（%d 秒内不配就自动退出）\r\n",
+	       KE_SETUP_TIMEOUT_MS / 1000);
 	ke_led_set_state(KE_LED_SETUP);
 	ke_audio_beep(KE_BEEP_NEW);
 
-	if (!softap_start()) {
-		KE_LOG("配网起不来：softap 失败\r\n");
+	stage_defaults();
+
+	if (!ke_ble_config_start()) {
+		KE_LOG("蓝牙配置起不来\r\n");
+		ke_led_set_state(KE_LED_OFF);
 		return -1;
 	}
-	ke_web_start();
 
 	uint32_t start = rtos_get_time();
 	uint32_t ok_at = 0;
@@ -213,24 +323,13 @@ int ke_setup_run(void)
 	bool keys_armed = false;
 
 	while (1) {
-		ke_form_t form;
-		if (ke_web_take_form(&form)) {
-			/* 先把表单拿到手再改 Wi-Fi：连 STA 会切射频信道，
-			 * 浏览器那条连接很可能断掉，所以 /save 的响应必须已经写完。 */
-			rtos_delay_milliseconds(KE_SETUP_APPLY_GRACE);
-
-			const char *ca_pem = ke_web_take_ca();
-			char err[96];
-			if (apply_form(&form, ca_pem, err, sizeof(err)) == 0) {
-				KE_LOG("配对成功，8 秒后退出配网模式\r\n");
-				ke_web_set_state(KE_SETUP_OK, "配对成功");
+		ke_ble_req_t req;
+		if (ke_ble_take_req(&req)) {
+			if (handle_req(&req)) {
+				KE_LOG("蓝牙配置完成，%d 秒后退出配置模式\r\n", KE_SETUP_OK_DWELL_MS / 1000);
 				ke_audio_beep(KE_BEEP_OK);
 				ok_at = rtos_get_time();
 				result = 0;
-			} else {
-				KE_LOG("配网失败：%s\r\n", err);
-				ke_web_set_state(KE_SETUP_ERROR, err);
-				ke_audio_beep(KE_BEEP_ERR);
 			}
 			continue;
 		}
@@ -239,23 +338,22 @@ int ke_setup_run(void)
 			break;
 		}
 		if (rtos_get_time() - start > KE_SETUP_TIMEOUT_MS) {
-			KE_LOG("配网超时\r\n");
+			KE_LOG("蓝牙配置超时\r\n");
 			break;
 		}
 
-		/* 按键退出：进配网时用户正按着两个键，所以先等它们都松开再认按键 */
+		/* 按键退出：进配置时用户正按着两个键，所以先等它们都松开再认按键 */
 		if (!ke_key_raw_down(KE_KEY_1) && !ke_key_raw_down(KE_KEY_2)) {
 			keys_armed = true;
 		} else if (keys_armed) {
-			KE_LOG("按键取消配网\r\n");
+			KE_LOG("按键取消蓝牙配置\r\n");
 			break;
 		}
 
 		rtos_delay_milliseconds(100);
 	}
 
-	ke_web_stop();
-	softap_stop();
+	ke_ble_config_stop();
 	ke_led_set_state(KE_LED_OFF);
 	return result;
 }

@@ -31,6 +31,9 @@ static uint32_t s_last_frame = 0xFFFFFFFFu;
 static bool s_spi_ok = false;
 static uint32_t s_frames;      /* 已发送帧数，用于诊断 */
 
+/* 亮度（Q8）：256 = 100%。在 ws_send 里统一缩放所有灯效。 */
+static volatile int32_t s_bright_q8 = 256;
+
 /* ------------------------------------------------------------ 波形编码 */
 
 /* '0' -> 0b100，'1' -> 0b110，高位先出 */
@@ -76,6 +79,11 @@ static void ws_pin_force_low(void)
 
 static void ws_send(uint8_t r, uint8_t g, uint8_t b)
 {
+	/* 亮度统一在这里缩放：灯效代码只关心颜色，不用操心亮度 */
+	r = (uint8_t)(((int32_t)r * s_bright_q8) >> 8);
+	g = (uint8_t)(((int32_t)g * s_bright_q8) >> 8);
+	b = (uint8_t)(((int32_t)b * s_bright_q8) >> 8);
+
 	uint8_t grb[3] = {g, r, b};      /* WS2812B 帧顺序是 GRB */
 	uint8_t buf[WS_TX_BYTES];
 
@@ -219,6 +227,24 @@ static void flash(uint8_t r, uint8_t g, uint8_t b, uint32_t ms)
 {
 	s_flash_rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 	s_flash_until = rtos_get_time() + ms;
+}
+
+void ke_led_set_brightness(int pct)
+{
+	if (pct < 0) {
+		pct = 0;
+	}
+	if (pct > 100) {
+		pct = 100;
+	}
+	s_bright_q8 = (int32_t)(pct * 256 / 100);
+	s_last_frame = 0xFFFFFFFFu;      /* 逼下一拍重画，改亮度立刻可见 */
+	KE_LOG("灯亮度 -> %d%%\r\n", pct);
+}
+
+int ke_led_brightness(void)
+{
+	return (int)(s_bright_q8 * 100 / 256);
 }
 
 void ke_led_flash_green(void)

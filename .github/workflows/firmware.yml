@@ -1,12 +1,13 @@
 name: Firmware
 
 # 固件两道关：
-#   static —— 不需要 SDK，秒级。查配网页（内联 HTML/JS/表单字段）和内置信任锚指纹。
+#   static —— 不需要 SDK，秒级。查蓝牙 GATT 协议和 App 常量是否还一致、内置信任锚指纹。
 #   build  —— 真编一次 bk7258（SDK 826 MB + 工具链 149 MB，首次约 10 分钟，之后走缓存）。
 #             本地等价：firmware/tools/build.sh
 #
-# 为什么 static 值得单独存在：ke_web.c 里那段 HTML 是一个巨型 C 字符串字面量，
-# 少个引号/错个 JS 语法编译器不会报错，但手机打开配网页就是白屏 —— 只能上板才发现。
+# 为什么 static 值得单独存在：蓝牙协议的数字（UUID/命令/状态）同时写在固件 C 枚举
+# 和 app/src/ble/protocol.ts 里，一边改了另一边没改，现象是"连上了但点了没反应"，
+# 只能上板才发现。
 
 on:
   pull_request:
@@ -46,8 +47,8 @@ jobs:
           python3 --version
           node --version
 
-      - name: 配网页（HTML 闭合 / 表单字段 / 内联 JS 语法）
-        run: python3 tools/checks/check_portal.py
+      - name: 蓝牙协议（固件 GATT ↔ App 常量）
+        run: python3 tools/checks/check_ble_protocol.py
 
       - name: 内置信任锚指纹（Let's Encrypt ISRG Root X1 + X2）
         run: python3 tools/checks/check_ca.py

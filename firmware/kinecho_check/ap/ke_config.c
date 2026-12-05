@@ -77,6 +77,9 @@ static bool cfg_sane(const ke_cfg_t *c)
 	if (c->port == 0 || c->tls > 1) {
 		return false;
 	}
+	if (c->volume > 100 || c->led > 100) {
+		return false;
+	}
 	return str_ok(c->host, sizeof(c->host))
 	       && str_ok(c->fallback_ip, sizeof(c->fallback_ip))
 	       && str_ok(c->device, sizeof(c->device))
@@ -132,6 +135,8 @@ static void cfg_fill_defaults(ke_cfg_t *c)
 	copy_str(c->token, sizeof(c->token), KE_TOKEN);
 	copy_str(c->ssid, sizeof(c->ssid), KE_WIFI_SSID);
 	copy_str(c->pass, sizeof(c->pass), KE_WIFI_PASSWORD);
+	c->volume = KE_CFG_DEF_VOLUME;
+	c->led = KE_CFG_DEF_LED;
 	c->crc = cfg_crc(c);
 }
 
@@ -159,6 +164,23 @@ void ke_config_init(void)
 
 	/* 长度不对 / magic / 版本 / crc 任何一项不过，都整体回落默认值：
 	 * 半个配置比没有配置更难查（表现为"地址对但令牌是旧的"这种玄学问题）。 */
+
+	/* v1 迁移：v1 结构体尾部本来就有 2 字节对齐填充，v2 正好把那两个字节
+	 * 用成 volume/led，所以 sizeof 和所有字段偏移都没变、CRC 照样对得上。
+	 * 直接补默认值再存一次，用户不用重新配对。 */
+	if (n == (int)sizeof(from_flash) && from_flash.version == KE_CFG_VERSION_V1
+	    && from_flash.magic == KE_CFG_MAGIC && cfg_crc(&from_flash) == from_flash.crc) {
+		KE_LOG("配置：v1 → v2 迁移（补上音量/灯亮度默认值）\r\n");
+		s_cfg = from_flash;
+		s_cfg.version = KE_CFG_VERSION;
+		s_cfg.volume = KE_CFG_DEF_VOLUME;
+		s_cfg.led = KE_CFG_DEF_LED;
+		ke_config_save();
+		ke_config_log();
+		ke_config_load_ca();
+		return;
+	}
+
 	uint32_t crc = cfg_crc(&from_flash);
 	const char *why = NULL;
 
@@ -400,6 +422,34 @@ bool ke_config_set_tls(bool on)
 	return true;
 }
 
+bool ke_config_set_volume(int pct)
+{
+	if (pct < 0 || pct > 100) {
+		return false;
+	}
+	s_cfg.volume = (uint8_t)pct;
+	return true;
+}
+
+bool ke_config_set_led(int pct)
+{
+	if (pct < 0 || pct > 100) {
+		return false;
+	}
+	s_cfg.led = (uint8_t)pct;
+	return true;
+}
+
+int ke_config_volume(void)
+{
+	return ke_config()->volume <= 100 ? ke_config()->volume : KE_CFG_DEF_VOLUME;
+}
+
+int ke_config_led(void)
+{
+	return ke_config()->led <= 100 ? ke_config()->led : KE_CFG_DEF_LED;
+}
+
 bool ke_config_set_token(const char *token)
 {
 	return copy_str(s_cfg.token, sizeof(s_cfg.token), token ? token : "");
@@ -414,12 +464,13 @@ void ke_config_log(void)
 		/* 只打前 6 位：够核对"是不是这一串"，又不至于把凭据完整写进日志 */
 		os_snprintf(tok, sizeof(tok), "%.6s…", s_cfg.token);
 	}
-	KE_LOG("配置：server=%s:%u%s fallback=%s device=%s wifi=%s token=%s\r\n",
+	KE_LOG("配置：server=%s:%u%s fallback=%s device=%s wifi=%s token=%s volume=%d led=%d\r\n",
 	       s_cfg.host[0] ? s_cfg.host : "(空)",
 	       (unsigned)s_cfg.port,
 	       s_cfg.tls ? "(https)" : "(http)",
 	       s_cfg.fallback_ip[0] ? s_cfg.fallback_ip : "-",
 	       s_cfg.device[0] ? s_cfg.device : "(空)",
 	       s_cfg.ssid[0] ? s_cfg.ssid : "(空)",
-	       tok[0] ? tok : "(未配对)");
+	       tok[0] ? tok : "(未配对)",
+	       s_cfg.volume, s_cfg.led);
 }
