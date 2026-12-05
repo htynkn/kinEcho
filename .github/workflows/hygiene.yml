@@ -1,0 +1,66 @@
+name: Hygiene
+
+# 仓库卫生：私密文件不能进 git、已知泄露过的字面量不能回来。
+#
+# 背景：这个仓库曾经把真实的 Wi-Fi SSID/口令和内网 IP 写死在固件配置里并提交过。
+# 工作区清理容易，回退难 —— 所以把它做成门，每次 PR 都跑，1 秒出结果。
+#
+# 本地等价命令：python3 tools/checks/check_no_secrets.py
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hygiene-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  no-secrets:
+    name: 私密信息 / 私密文件
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: 检查被跟踪的文件
+        run: python3 tools/checks/check_no_secrets.py
+
+      - name: .gitignore 里的规则真的生效
+        run: |
+          # 这些路径必须被忽略；忽略规则失效意味着"哪天顺手 commit 一次就泄露了"
+          fail=0
+          for path in \
+            firmware/kinecho_check/ap/ke_local.h \
+            server/.env.local \
+            server/certs/key.pem \
+            server/data/kinecho.db
+          do
+            if ! git check-ignore -q "$path"; then
+              echo "::error::$path 没有被 .gitignore 忽略"
+              fail=1
+            else
+              echo "ok: $path 被忽略"
+            fi
+          done
+          exit $fail
+
+      # actionlint 会校 YAML 语法、${{ }} 表达式、action 的输入名、run: 里的 shell
+      # （runner 自带 shellcheck，它会自动调）。脚本类的东西写在 workflow 里最容易
+      # 悄悄坏掉，所以把它也当成代码来检。
+      - name: Lint workflows (actionlint)
+        env:
+          ACTIONLINT_VER: "1.7.12"
+        run: |
+          curl -sSL --retry 3 -o /tmp/actionlint.tgz \
+            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VER}/actionlint_${ACTIONLINT_VER}_linux_amd64.tar.gz"
+          tar -xzf /tmp/actionlint.tgz -C /tmp actionlint
+          /tmp/actionlint -version
+          /tmp/actionlint -no-color .github/workflows/*.yml

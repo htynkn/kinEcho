@@ -1,24 +1,61 @@
 // SPDX-License-Identifier: Apache-2.0
 /*
- * KinEcho 固件配置：所有需要"改一下适配自己家"的东西都在这一个文件里。
+ * KinEcho 固件**构建配置**。这里只放"公开且和家庭隐私无关"的东西：
+ * 引脚、音频参数、超时、日志。
  *
- * 改完必须重新编译烧录（没有配网流程，Wi-Fi 和服务端地址都是编进固件的）。
+ * 服务端地址 / Wi-Fi / 设备令牌属于私密信息，**不能进 git**，分两条路给：
+ *
+ *   1) 运行期（推荐）：烧完板用串口配，存在 easyflash 里，不落代码也不落 git
+ *         kinecho host kinecho.example.com 443
+ *         kinecho wifi 你家Wi-Fi名 你家Wi-Fi口令
+ *         kinecho claim ABCD-EFGH        # 家长网页上拿的一次性配对码
+ *         kinecho show
+ *
+ *   2) 编译期（首次烧板图省事）：把 ap/ke_local.h.example 复制成 ap/ke_local.h
+ *      再填值。ke_local.h 已在 .gitignore 里；没有这个文件也能正常编译，
+ *      设备会进"待配对"状态（琥珀三闪）并等你用串口配。
  */
 #pragma once
 
-/* ---------------------------------------------------------------- 网络 */
-/* 家里路由器 */
-#define KE_WIFI_SSID          "315home"
-#define KE_WIFI_PASSWORD      "sdxsdxsdxsdx"
+/* ---------------------------------------------------------------- 本地私密配置 */
+#if defined(__has_include)
+#  if __has_include("ke_local.h")
+#    include "ke_local.h"
+#  endif
+#endif
 
-/* 跑 server/ 那台机器的 IP。用 DHCP 的话记得在路由器上给它留固定 IP，
- * 否则换了地址设备就连不上（设备没有屏幕，不方便现场改）。 */
-#define KE_SERVER_HOST        "192.168.31.48"
-#define KE_SERVER_PORT        8000
-/* 与服务端 KINECHO_TOKEN 一致 */
-#define KE_TOKEN              "dev-token"
-/* 设备名，服务端 KINECHO_DEVICE_ID 一致 */
+/* 没有 ke_local.h，或者 ke_local.h 里没写某一项时，用下面的空默认值。
+ * 空值 = "还没配"，设备会提示怎么配，而不是拿一个假地址去连。 */
+#ifndef KE_WIFI_SSID
+#define KE_WIFI_SSID          ""
+#endif
+#ifndef KE_WIFI_PASSWORD
+#define KE_WIFI_PASSWORD      ""
+#endif
+#ifndef KE_SERVER_HOST
+#define KE_SERVER_HOST        ""
+#endif
+#ifndef KE_SERVER_PORT
+#define KE_SERVER_PORT        80
+#endif
+#ifndef KE_SERVER_TLS
+#define KE_SERVER_TLS         0     /* 1 = https（mbedtls，见 ke_tls.c）；纯局域网 http 就留 0 */
+#endif
+#ifndef KE_SERVER_FALLBACK_IP
+#define KE_SERVER_FALLBACK_IP ""    /* 域名解析失败时的兜底 IP，可留空 */
+#endif
+#ifndef KE_TOKEN
+#define KE_TOKEN              ""    /* 留空 = 还没配对 */
+#endif
+#ifndef KE_DEVICE_ID
 #define KE_DEVICE_ID          "kinecho"
+#endif
+
+/* TLS 信任锚（可选）：填一坨 PEM 就是"只用这张根证书验证服务器"（自建 CA）。
+ * 留空 = 用内置的 Let's Encrypt 根（ke_ca.c）。配网页上传的根证书优先级更高。 */
+#ifndef KE_TLS_CA_PEM
+#define KE_TLS_CA_PEM         ""
+#endif
 
 /* ---------------------------------------------------------------- 引脚 */
 /* 见 firmware/README.md 第 3 节的实测引脚表 */
@@ -36,6 +73,7 @@
 
 #define KE_REC_MAX_MS         20000     /* 单条录音上限（松手/到点都停） */
 #define KE_REC_MIN_MS         400       /* 太短的按下当误触丢掉 */
+#define KE_SETUP_HOLD_MS      5000      /* 两个键同时按住多久进配网模式 */
 #define KE_MAX_MSG_BYTES      (2 * 1024 * 1024)   /* 与服务端上限一致 */
 #define KE_MAX_QUEUE          8         /* 本地最多记住多少条待播留言 */
 

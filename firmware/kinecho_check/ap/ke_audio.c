@@ -132,10 +132,31 @@ int ke_audio_record(int16_t *dst, int max_samples)
 		(void)AUD_REG(A_DMIC_PORT);
 	}
 
+	/* 双键同时按住 = 要进配网的信号。在录音循环里检测是必需的，
+	 * 因为按 KEY1 会立刻开始录音并把主循环卡在这里最多 20 秒。 */
+	uint32_t both_since = 0;
+	int both_div = 0;
+
 	while (n < max_samples) {
 		/* 每个样点都看一眼按键，松手立刻停（32 kHz → 31 µs 一次） */
 		if (!ke_key_raw_down(KE_KEY_1)) {
 			break;
+		}
+		if (ke_key_raw_down(KE_KEY_2)) {
+			/* 不用每个样点都读时钟：512 样点（≈16 ms）查一次足够 */
+			if (both_since == 0) {
+				both_since = rtos_get_time();
+				both_div = 0;
+			} else if (++both_div >= 512) {
+				both_div = 0;
+				if (rtos_get_time() - both_since >= KE_SETUP_HOLD_MS) {
+					KE_LOG("双键按住 %d ms，转配网模式\r\n", KE_SETUP_HOLD_MS);
+					return KE_REC_SETUP;
+				}
+			}
+		} else {
+			both_since = 0;
+			both_div = 0;
 		}
 		if (!(AUD_REG(A_FIFO_ST) & DMIC_EMPTY)) {
 			dst[n++] = (int16_t)(AUD_REG(A_DMIC_PORT) & 0xFFFF);
@@ -383,8 +404,64 @@ int ke_audio_play_wav(const uint8_t *wav, int len, int (*abort_cb)(void))
 	return 0;
 }
 
-/* ---------------------------------------------------------------- 提示音 */
+int ke_audio_play_pcm16(const int16_t *pcm, uint32_t frames, int (*abort_cb)(void))
+{
+	if (!pcm || frames < 2) {
+		return -1;
+	}
 
+	/* 与 play_wav 同一套重采样/滤波，只是不扫峰值、不加增益：
+	 * 语音素材在生成时已经归一化到 0.85 满量程。 */
+	uint32_t step = (uint32_t)(((uint64_t)KE_AUDIO_RATE << 16) / s_hw_rate);
+	if (step == 0) {
+		step = 1;
+	}
+
+	ke_filter_t f = {0};
+	f.hp_lp = pcm[0];
+	f.lp_lp = 0;
+	int32_t fy_cur = filt_apply(&f, pcm[0]);
+	int32_t fy_nxt = filt_apply(&f, pcm[1]);
+	uint32_t cur = 0;
+	uint32_t pos = 0;
+
+	amp_on();
+	uint32_t t0 = rtos_get_time();
+	uint32_t out = 0;
+	for (;;) {
+		uint32_t k = pos >> 16;
+		if (k + 1 >= frames) {
+			break;
+		}
+		while (cur < k) {
+			fy_cur = fy_nxt;
+			cur++;
+			uint32_t i = (cur + 1 < frames) ? (cur + 1) : cur;
+			fy_nxt = filt_apply(&f, pcm[i]);
+		}
+		int32_t frac = (int32_t)(pos & 0xFFFF);
+		int32_t v = fy_cur + (((fy_nxt - fy_cur) * frac) >> 16);
+		if (v > 32767) v = 32767;
+		if (v < -32768) v = -32768;
+		i2s_put((int16_t)v);
+
+		if ((out & 0x7F) == 0 && abort_cb && abort_cb()) {
+			ke_audio_amp_off();
+			return 1;
+		}
+		out++;
+		pos += step;
+	}
+
+	KE_LOG("语音播放：%u 帧 → 输出 %u 帧，%u ms\r\n",
+	       (unsigned)frames, (unsigned)out, (unsigned)(rtos_get_time() - t0));
+
+	rtos_delay_milliseconds(20);
+	ke_audio_amp_off();
+	return 0;
+}
+
+/* ---------------------------------------------------------------- 提示音 */
 static const int16_t s_sin64[64] = {
 	0, 3212, 6393, 9512, 12539, 15446, 18204, 20787,
 	23170, 25329, 27245, 28898, 30273, 31356, 32137, 32609,
@@ -449,6 +526,9 @@ void ke_audio_beep(ke_beep_t kind)
 	case KE_BEEP_NONE:
 	default:
 		tone(440, 90, 6000);
+		break;
+	case KE_BEEP_REC:
+		tone(1200, 70, 7000);
 		break;
 	}
 	rtos_delay_milliseconds(20);

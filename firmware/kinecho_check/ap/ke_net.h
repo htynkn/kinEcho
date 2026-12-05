@@ -23,6 +23,12 @@ bool ke_net_wifi_online(void);
 void ke_net_wifi_restart(void);
 
 /*
+ * Wi-Fi 凭据被改过之后调用：断开并把状态机复位，
+ * 下一次 ke_net_wifi_connect() 才会用 ke_config() 里的新值重新 set_config。
+ */
+void ke_net_wifi_reconfigure(void);
+
+/*
  * 发一个 GET/POST，把响应体读进 buf。
  *
  * abort_cb：每收一小段就回调一次，返回 true 时立刻放弃请求并返回 KE_HTTP_ABORTED，

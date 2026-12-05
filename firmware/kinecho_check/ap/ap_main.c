@@ -20,9 +20,13 @@
 #include <driver/gpio.h>
 
 #include "kinecho_config.h"
+#include "ke_config.h"
+#include "ke_cli.h"
+#include "ke_setup.h"
 #include "ke_led.h"
 #include "ke_keys.h"
 #include "ke_audio.h"
+#include "ke_voice.h"
 #include "ke_net.h"
 #include "ke_api.h"
 
@@ -55,12 +59,17 @@ static uint32_t s_k2_press_ms;
  * 否则按下那一刻就会把自己的播放判成"被打断" */
 static bool s_play_ignore_key2;
 
+/* 双键同时按住的起始时刻（0 = 没在按）；用于进配网模式 */
+static uint32_t s_both_since;
+
 static volatile bool s_play_cut_by_key2;
 /* 开机时如果 KEY1 就是低电平（接线/极性不对、或轴卡住），
  * 绝不能直接开始录音——先要看到一次"松开"，之后才接受按下。 */
 static bool s_key1_armed;
 
 /* ---------------------------------------------------------------- 队列 */
+
+static void refresh_idle_led(void);   /* 定义在下面，do_claim 里会用到 */
 
 static bool queue_contains(int id)
 {
@@ -107,6 +116,10 @@ static volatile bool s_tap_pending[KE_KEY_COUNT];
 
 static int abort_on_key1(void)
 {
+	/* 串口排了配对请求时也让长轮询/下载提前返回，几十毫秒内就能执行 */
+	if (ke_cli_claim_pending()) {
+		return 1;
+	}
 	if (s_key1_armed && ke_key_raw_down(KE_KEY_1)) {
 		s_tap_pending[KE_KEY_1] = true;
 		return 1;
@@ -117,6 +130,9 @@ static int abort_on_key1(void)
 static int abort_on_any_key(void)
 {
 	int hit = 0;
+	if (ke_cli_claim_pending()) {
+		return 1;
+	}
 	if (s_key1_armed && ke_key_raw_down(KE_KEY_1)) {
 		s_tap_pending[KE_KEY_1] = true;
 		hit = 1;
@@ -131,25 +147,98 @@ static int abort_on_any_key(void)
 	return hit;
 }
 
+/* ---------------------------------------------------------------- 配对 */
+
+/* 用串口给的配对码换设备令牌；成功就写进 easyflash。
+ * 整个过程几十毫秒到一两秒，不用单独开任务，直接在 app_task 里顺序做。 */
+static void do_claim(const char *code)
+{
+	KE_LOG("配对：用 %s 换设备令牌 …\r\n", code);
+
+	if (!ke_net_wifi_online() && !ke_net_wifi_connect(20000)) {
+		KE_LOG("配对失败：Wi-Fi 没连上（先 `kinecho wifi <ssid> <pass>`）\r\n");
+		ke_led_flash_red();
+		return;
+	}
+
+	char token[KE_CFG_TOK_LEN];
+	if (ke_api_claim(code, token, sizeof(token)) != 0) {
+		KE_LOG("配对失败：配对码可能已过期/已用过，网页上重新生成一个\r\n");
+		ke_led_flash_red();
+		return;
+	}
+
+	ke_config_set_token(token);
+	if (!ke_config_save()) {
+		/* 不阻断使用，但要大声说出来：下次重启就丢令牌了 */
+		KE_LOG("！！配对成功但令牌没写进 flash，重启会丢\r\n");
+	}
+	ke_voice_say(KE_VOICE_PAIRED, abort_on_any_key);
+	KE_LOG("配对完成：设备 %s 已就绪\r\n", ke_config()->device);
+
+	s_newest_id = ke_api_latest_id();
+	refresh_idle_led();
+}
+
+/* ---------------------------------------------------------------- 配网 */
+
+/* 进配网模式并等它结束；回来后把网络状态重新拉一遍 */
+static void enter_setup(void)
+{
+	s_k2_waiting = false;
+	s_play_ignore_key2 = false;
+
+	KE_LOG("进入配网模式（同时按住两个键 5 秒触发）\r\n");
+	ke_led_set_state(KE_LED_SETUP);
+	ke_voice_say(KE_VOICE_SETUP, abort_on_any_key);
+	int rc = ke_setup_run();
+	KE_LOG("配网结束 rc=%d\r\n", rc);
+
+	/* Wi-Fi/令牌可能变了，按新配置重走一次；连上后再把结果说出来 */
+	if (ke_config()->ssid[0]) {
+		ke_voice_say(KE_VOICE_NET_CONNECTING, abort_on_any_key);
+	}
+	ke_led_set_state(KE_LED_WIFI);
+	bool net = ke_net_wifi_connect(20000);
+	if (ke_config_claimed()) {
+		ke_voice_say(net ? KE_VOICE_PAIRED : KE_VOICE_NET_FAIL, abort_on_any_key);
+		if (net) {
+			ke_voice_say(KE_VOICE_SAY, abort_on_any_key);   /* 滴声后说话的引导 */
+		}
+		s_newest_id = ke_api_latest_id();
+		KE_LOG("配网后已就绪：最新下行留言 #%d\r\n", s_newest_id);
+	} else if (ke_config()->ssid[0]) {
+		ke_voice_say(net ? KE_VOICE_NET_OK : KE_VOICE_NET_FAIL, abort_on_any_key);
+	}
+	refresh_idle_led();
+}
+
 /* ---------------------------------------------------------------- 录音上传 */
 
-static void on_key1_pressed(void)
+/* 录音；返回 true 表示用户要进配网（双键长按）而不是说话 */
+static bool on_key1_pressed(void)
 {
 	KE_LOG("KEY1 按下，开始录音\r\n");
 	if (!ke_key_raw_down(KE_KEY_1)) {
 		KE_LOG("按下瞬间读到高电平，忽略\r\n");
-		return;
+		return false;
 	}
+	/* 先给一声短促的"滴"：提示语里说的"滴声后说话"就是这个 */
+	ke_audio_beep(KE_BEEP_REC);
 	ke_led_set_state(KE_LED_REC);
 
 	int n = ke_audio_record(s_rec_pcm, KE_REC_MAX_SAMPLES);
+	if (n == KE_REC_SETUP) {
+		KE_LOG("放弃这段录音，进配网模式\r\n");
+		return true;
+	}
 	int ms = n * 1000 / KE_MIC_RATE;
 	KE_LOG("录音结束：%d 样点 / %d ms\r\n", n, ms);
 
 	if (n < KE_REC_MIN_SAMPLES) {
 		KE_LOG("太短，丢弃\r\n");
 		ke_led_flash_green();
-		return;
+		return false;
 	}
 
 	int wav_len = ke_audio_encode_wav(s_rec_pcm, n, s_rec_wav, KE_WAV_MAX_BYTES);
@@ -157,22 +246,23 @@ static void on_key1_pressed(void)
 		KE_LOG("WAV 编码失败 %d\r\n", wav_len);
 		ke_led_flash_red();
 		ke_audio_beep(KE_BEEP_ERR);
-		return;
+		return false;
 	}
 
 	if (!ke_net_wifi_online() && !ke_net_wifi_connect(15000)) {
 		KE_LOG("没网，录音发不出去\r\n");
 		ke_led_flash_red();
-		ke_audio_beep(KE_BEEP_ERR);
-		return;
+		ke_voice_say(KE_VOICE_NO_NET, abort_on_any_key);
+		return false;
 	}
 
 	if (ke_api_upload(s_rec_wav, wav_len, NULL) == 0) {
-		ke_audio_beep(KE_BEEP_OK);
+		ke_voice_say(KE_VOICE_SENT, abort_on_any_key);
 	} else {
 		ke_led_flash_red();
-		ke_audio_beep(KE_BEEP_ERR);
+		ke_voice_say(KE_VOICE_SEND_FAIL, abort_on_any_key);
 	}
+	return false;
 }
 
 /* ---------------------------------------------------------------- 下载 */
@@ -329,7 +419,7 @@ static int poll_inbox(void)
 	}
 	if (added > 0) {
 		KE_LOG("收到 %d 条新留言（队列 %d）\r\n", added, s_queue_n);
-		ke_audio_beep(KE_BEEP_NEW);
+		ke_voice_say(KE_VOICE_NEW_MSG, abort_on_any_key);
 	} else {
 		static int quiet = 0;
 		if (++quiet % 3 == 0) {      /* 约每分钟一行，证明它还活着 */
@@ -401,8 +491,16 @@ static void app_task(void *arg)
 		}
 	}
 
+	ke_voice_init();
+
+	if (ke_config()->ssid[0]) {
+		ke_voice_say(KE_VOICE_NET_CONNECTING, abort_on_any_key);
+	}
 	ke_led_set_state(KE_LED_WIFI);
-	ke_net_wifi_connect(20000);
+	bool net = ke_net_wifi_connect(20000);
+	if (ke_config()->ssid[0]) {
+		ke_voice_say(net ? KE_VOICE_NET_OK : KE_VOICE_NET_FAIL, abort_on_any_key);
+	}
 	refresh_idle_led();
 
 	int net_fail = 0;
@@ -413,12 +511,57 @@ static void app_task(void *arg)
 	s_newest_id = ke_api_latest_id();
 	KE_LOG("就绪：按住 KEY1 说话，拍 KEY2 听，长按 KEY2 重播最新一条（最新 #%d）\r\n",
 	       s_newest_id);
+	if (ke_config_claimed()) {
+		/* 只在开机时讲一次怎么用：平时靠灯的呼吸/闪烁和一声"滴"就够了 */
+		ke_voice_say(KE_VOICE_READY, abort_on_any_key);
+	}
 
 	uint32_t boot_ms = rtos_get_time();
 	int raw_div = 0;
 
 	while (1) {
 		ke_keys_poll();
+
+		/* 双键同时按住 ≥ 5 秒 → 配网模式。
+		 * 放在最前面（包括“还没配对”之前）：如果设备本来就没配好，
+		 * 那这个手势就是用户唯一的入口。录音中那个路径在 ke_audio_record
+		 * 里检测（因为按键会把主循环卡在录音里）。 */
+		if (ke_key_raw_down(KE_KEY_1) && ke_key_raw_down(KE_KEY_2)) {
+			if (s_both_since == 0) {
+				s_both_since = rtos_get_time();
+			} else if (rtos_get_time() - s_both_since >= KE_SETUP_HOLD_MS) {
+				s_both_since = 0;
+				s_tap_pending[KE_KEY_1] = false;
+				s_tap_pending[KE_KEY_2] = false;
+				enter_setup();
+				continue;
+			}
+		} else {
+			s_both_since = 0;
+		}
+
+		/* 串口 `kinecho claim <配对码>` 排过来的请求：优先处理，
+		 * 因为它已经把正在挂着的长轮询打断了（abort_on_* 里判断）。 */
+		const char *claim_code = ke_cli_take_claim_code();
+		if (claim_code) {
+			do_claim(claim_code);
+			continue;
+		}
+
+		/* 没配对就只能等配：录了也传不出去，不如用灯和日志把原因说清楚。 */
+		if (!ke_config_claimed()) {
+			static bool told;
+			ke_led_set_state(KE_LED_SETUP);
+			if (!told) {
+				told = true;
+				KE_LOG("还没配对：同时按住两个键 5 秒进配网，"
+				       "或串口输 `kinecho claim <配对码>`\r\n");
+				ke_config_log();
+				ke_voice_say(KE_VOICE_UNPAIRED, abort_on_any_key);
+			}
+			rtos_delay_milliseconds(200);
+			continue;
+		}
 
 		/* 开机 20 秒内每 2 秒打一次引脚原始电平，方便核对接线/极性 */
 		if (rtos_get_time() - boot_ms < 20000 && ++raw_div % 100 == 0) {
@@ -432,17 +575,19 @@ static void app_task(void *arg)
 			s_key2_armed = true;
 		}
 
-		if (key_fired(KE_KEY_1)) {
-			if (!s_key1_armed) {
-				KE_LOG("KEY1 一直读到低电平，先忽略（检查接线/极性）；"
-				       "看到一次松开后就正常了\r\n");
+			if (key_fired(KE_KEY_1)) {
+				if (!s_key1_armed) {
+					KE_LOG("KEY1 一直读到低电平，先忽略（检查接线/极性）；"
+					       "看到一次松开后就正常了\r\n");
+					refresh_idle_led();
+					continue;
+				}
+				if (on_key1_pressed()) {
+					enter_setup();
+				}
 				refresh_idle_led();
 				continue;
 			}
-			on_key1_pressed();
-			refresh_idle_led();
-			continue;
-		}
 		if (!s_k2_waiting && key_fired(KE_KEY_2)) {
 			if (!s_key2_armed) {
 				KE_LOG("KEY2 上电时读到低电平，先忽略（等一次松开）\r\n");
@@ -457,6 +602,12 @@ static void app_task(void *arg)
 			/* 不在这里做网络操作：短按/长按判定最多 800 ms，等完再干活 */
 			if (ke_key_raw_down(KE_KEY_2)) {
 				if (rtos_get_time() - s_k2_press_ms >= KE_KEY2_LONG_MS) {
+					if (ke_key_raw_down(KE_KEY_1)) {
+						/* 双键都按着：用户要配网，不要在这里触发“重播最新”
+						 * （那会走网络，把上面的配网计时卡死） */
+						rtos_delay_milliseconds(20);
+						continue;
+					}
 					s_k2_waiting = false;
 					on_key2_long_pressed();
 					refresh_idle_led();
@@ -528,6 +679,10 @@ int main(void)
 	BK_LOGI(TAG, "KinEcho 启动\r\n");
 	bk_init();
 
+	/* 配置必须在用网之前读：easyflash 在 bk_init() 里已经初始化好了 */
+	ke_config_init();
+	ke_cli_init();
+
 	ke_led_init();
 	ke_keys_init();
 	ke_audio_init();
@@ -536,6 +691,8 @@ int main(void)
 	rtos_create_thread(&th, BEKEN_DEFAULT_WORKER_PRIORITY, "ke_led",
 	                   (beken_thread_function_t)ke_led_task, 2048, NULL);
 	rtos_create_thread(&th, BEKEN_DEFAULT_WORKER_PRIORITY, "ke_app",
-	                   (beken_thread_function_t)app_task, 6144, NULL);
+	                   /* 8192：配网路径会在本任务里走完 connect + claim
+	                    * （ke_net 的请求/响应头都在栈上），比纯业务路径多约 2 KB */
+	                   (beken_thread_function_t)app_task, 8192, NULL);
 	return 0;
 }

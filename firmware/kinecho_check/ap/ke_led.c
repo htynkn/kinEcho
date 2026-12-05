@@ -122,6 +122,14 @@ static void render(void)
 		case KE_LED_WIFI:
 			if (t % 1000 < 300) { r = 120; g = 55; b = 0; }   /* 琥珀 */
 			break;
+		case KE_LED_SETUP:
+			/* 琥珀三闪 / 2 s：与“连 Wi-Fi 慢闪”区分开。一个灯要表达
+			 * “地址错了/没配对”是不可能的，所以只能靠节奏 + 串口日志。 */
+			if ((t % 2000) < 120 || ((t % 2000) >= 280 && (t % 2000) < 400)
+			    || ((t % 2000) >= 560 && (t % 2000) < 680)) {
+				r = 120; g = 55; b = 0;
+			}
+			break;
 		case KE_LED_REC:
 			r = 160; g = 8; b = 0;
 			break;
@@ -190,6 +198,7 @@ static const char *state_name(ke_led_state_t st)
 	switch (st) {
 	case KE_LED_OFF:   return "熄灭";
 	case KE_LED_WIFI:  return "琥珀慢闪(连Wi-Fi)";
+	case KE_LED_SETUP: return "琥珀三闪(待配对)";
 	case KE_LED_REC:   return "红常亮(录音)";
 	case KE_LED_NEW:   return "绿呼吸(有新留言)";
 	case KE_LED_PLAY:  return "绿常亮(播放中)";

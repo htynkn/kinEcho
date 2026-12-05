@@ -5,6 +5,7 @@
 #include <os/mem.h>
 #include <os/str.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <modules/wifi.h>
 #include <components/netif.h>
 
@@ -14,7 +15,9 @@
 #include "lwip/api.h"
 
 #include "kinecho_config.h"
+#include "ke_config.h"
 #include "ke_net.h"
+#include "ke_tls.h"
 
 #define TAG "KE-NET"
 
@@ -48,13 +51,19 @@ bool ke_net_wifi_connect(uint32_t timeout_ms)
 		return true;
 	}
 
-	wifi_sta_config_t cfg = {0};
-	os_strcpy(cfg.ssid, KE_WIFI_SSID);
-	os_strcpy(cfg.password, KE_WIFI_PASSWORD);
+	const ke_cfg_t *cfg = ke_config();
+	if (!cfg->ssid[0]) {
+		KE_LOG("没配 Wi-Fi：串口执行 `kinecho wifi <ssid> <password>`\r\n");
+		return false;
+	}
 
-	KE_LOG("连接 Wi-Fi \"%s\" …\r\n", KE_WIFI_SSID);
+	wifi_sta_config_t sta = {0};
+	os_strcpy(sta.ssid, cfg->ssid);
+	os_strcpy(sta.password, cfg->pass);
+
+	KE_LOG("连接 Wi-Fi \"%s\" …\r\n", cfg->ssid);
 	if (!s_wifi_started) {
-		bk_err_t r1 = bk_wifi_sta_set_config(&cfg);
+		bk_err_t r1 = bk_wifi_sta_set_config(&sta);
 		bk_err_t r2 = bk_wifi_sta_start();
 		KE_LOG("sta_set_config=%d sta_start=%d\r\n", r1, r2);
 		s_wifi_started = true;
@@ -74,8 +83,8 @@ bool ke_net_wifi_connect(uint32_t timeout_ms)
 				}
 				rtos_delay_milliseconds(100);
 			}
-			KE_LOG("已联网，IP=%s 服务端=%s:%d\r\n",
-			       ip4.ip[0] ? ip4.ip : "?", KE_SERVER_HOST, KE_SERVER_PORT);
+			KE_LOG("已联网，IP=%s dns=%s 服务端=%s:%u\r\n",
+			       ip4.ip, ip4.dns, cfg->host, (unsigned)cfg->port);
 			return true;
 		}
 		rtos_delay_milliseconds(200);
@@ -98,36 +107,61 @@ void ke_net_wifi_restart(void)
 	bk_wifi_sta_connect();
 }
 
+void ke_net_wifi_reconfigure(void)
+{
+	/* 不复位 s_wifi_started 的话，ke_net_wifi_connect() 会继续用旧的 SSID，
+	 * 配网时就会“新密码存进去了但还是连旧 Wi-Fi”。 */
+	if (s_wifi_started) {
+		bk_wifi_sta_disconnect();
+		rtos_delay_milliseconds(300);
+		s_wifi_started = false;
+	}
+}
+
 /* ---------------------------------------------------------------- 解析地址 */
 
-static int resolve(const char *host, struct sockaddr_in *addr)
+/*
+ * 先当作 IP 字面量试，再走 DNS；DNS 失败还有配置里的兜底 IP。
+ * 兜底 IP 是专门给“家里路由器 DNS 抽风 → 设备变砖（无屏，改不了）”准备的。
+ */
+static int resolve(struct sockaddr_in *addr)
 {
+	const ke_cfg_t *cfg = ke_config();
+
 	os_memset(addr, 0, sizeof(*addr));
 	addr->sin_family = AF_INET;
-	addr->sin_port = htons(KE_SERVER_PORT);
+	addr->sin_port = htons(cfg->port);
 
 	ip_addr_t ip;
-	if (ipaddr_aton(host, &ip)) {
+	if (ipaddr_aton(cfg->host, &ip)) {
 		addr->sin_addr.s_addr = ip_addr_get_ip4_u32(&ip);
 		return 0;
 	}
-	if (netconn_gethostbyname(host, &ip) != ERR_OK) {
-		KE_LOG("域名解析失败：%s\r\n", host);
-		return -1;
+
+	if (netconn_gethostbyname(cfg->host, &ip) == ERR_OK) {
+		addr->sin_addr.s_addr = ip_addr_get_ip4_u32(&ip);
+		return 0;
 	}
-	addr->sin_addr.s_addr = ip_addr_get_ip4_u32(&ip);
-	return 0;
+
+	KE_LOG("域名解析失败：%s\r\n", cfg->host);
+	if (cfg->fallback_ip[0] && ipaddr_aton(cfg->fallback_ip, &ip)) {
+		KE_LOG("回落到兜底 IP %s\r\n", cfg->fallback_ip);
+		addr->sin_addr.s_addr = ip_addr_get_ip4_u32(&ip);
+		return 0;
+	}
+	return -1;
 }
 
 /* ---------------------------------------------------------------- 收发 */
 
 static int open_socket(uint32_t timeout_ms)
 {
+	const ke_cfg_t *cfg = ke_config();
 	struct sockaddr_in addr;
-	if (resolve(KE_SERVER_HOST, &addr) != 0) {
+
+	if (resolve(&addr) != 0) {
 		return -1;
 	}
-	addr.sin_port = htons(KE_SERVER_PORT);
 
 	int s = socket(AF_INET, SOCK_STREAM, 0);
 	if (s < 0) {
@@ -144,7 +178,7 @@ static int open_socket(uint32_t timeout_ms)
 	while (connect(s, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
 		if (ms_now() - start > KE_CONNECT_TIMEOUT) {
 			close(s);
-			KE_LOG("连不上 %s:%d\r\n", KE_SERVER_HOST, KE_SERVER_PORT);
+			KE_LOG("连不上 %s:%u\r\n", cfg->host, (unsigned)cfg->port);
 			return -1;
 		}
 		rtos_delay_milliseconds(100);
@@ -157,21 +191,67 @@ static void close_socket(int s)
 	closesocket(s);
 }
 
-static int send_all(int s, const void *data, int len)
+/*
+ * 连接抽象：明文和 TLS 走同一套上层代码。
+ * io_recv 的返回值：>0 字节、0 对端关闭、-1 这一拍没数据（超时，可重试）、
+ * -2 硬错误（TLS 报错等，应尽快放弃，不要等到 deadline）。
+ */
+typedef struct {
+	int  fd;
+	bool tls;
+} ke_io_t;
+
+static int io_send(ke_io_t *io, const void *buf, int len)
+{
+	if (io->tls) {
+		return ke_tls_send(buf, len);
+	}
+	int n = send(io->fd, buf, len, 0);
+	if (n > 0) {
+		return n;
+	}
+	if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+		return KE_TLS_AGAIN;
+	}
+	return -1;
+}
+
+static int io_recv(ke_io_t *io, void *buf, int len)
+{
+	if (io->tls) {
+		int n = ke_tls_recv(buf, len);
+		if (n > 0) {
+			return n;
+		}
+		if (n == 0) {
+			return 0;
+		}
+		return (n == KE_TLS_AGAIN) ? -1 : -2;
+	}
+	int n = recv(io->fd, buf, len, 0);
+	if (n > 0) {
+		return n;
+	}
+	if (n == 0) {
+		return 0;
+	}
+	return -1;
+}
+
+static int send_all(ke_io_t *io, const void *data, int len)
 {
 	const uint8_t *p = (const uint8_t *)data;
 	int sent = 0;
 	int retry = 0;
 	while (sent < len) {
-		int n = send(s, p + sent, len - sent, 0);
+		int n = io_send(io, p + sent, len - sent);
 		if (n > 0) {
 			sent += n;
 			retry = 0;
+		} else if (n < 0 || ++retry > 30) {
+			/* 超时（SO_SNDTIMEO 5 s）重试几次就放弃；硬错误直接放弃 */
+			return -1;
 		} else {
-			/* 发送超时（SO_SNDTIMEO 5 s），重试几次就放弃 */
-			if (++retry > 30) {
-				return -1;
-			}
 			rtos_delay_milliseconds(20);
 		}
 	}
@@ -182,17 +262,20 @@ static int send_all(int s, const void *data, int len)
  * 从 socket 精确读 want 字节。
  * 收不到（超时）就回去看 abort_cb/总超时，所以调用方的 timeout 可以远大于切片超时。
  */
-static int read_exact(int s, uint8_t *dst, int want, int (*abort_cb)(void), uint32_t deadline)
+static int read_exact(ke_io_t *io, uint8_t *dst, int want, int (*abort_cb)(void), uint32_t deadline)
 {
 	int got = 0;
 	while (got < want) {
-		int n = recv(s, dst + got, want - got, 0);
+		int n = io_recv(io, dst + got, want - got);
 		if (n > 0) {
 			got += n;
 			continue;
 		}
 		if (n == 0) {
 			return got;                  /* 对端关了 */
+		}
+		if (n == -2) {
+			return -2;                   /* TLS/网络硬错误，别在这里空转到 deadline */
 		}
 		if (abort_cb && abort_cb()) {
 			return KE_HTTP_ABORTED;
@@ -204,18 +287,18 @@ static int read_exact(int s, uint8_t *dst, int want, int (*abort_cb)(void), uint
 	return got;
 }
 
-static int read_byte(int s, uint8_t *out, int (*abort_cb)(void), uint32_t deadline)
+static int read_byte(ke_io_t *io, uint8_t *out, int (*abort_cb)(void), uint32_t deadline)
 {
-	int n = read_exact(s, out, 1, abort_cb, deadline);
+	int n = read_exact(io, out, 1, abort_cb, deadline);
 	return n == 1 ? 1 : n;   /* 0 = 对端关闭，<0 = 错误 */
 }
 
 /* 逐字节读到 "\r\n\r\n"，够本项目的响应头用（几百字节） */
-static int read_headers(int s, char *hdr, int cap, int (*abort_cb)(void), uint32_t deadline)
+static int read_headers(ke_io_t *io, char *hdr, int cap, int (*abort_cb)(void), uint32_t deadline)
 {
 	int n = 0;
 	while (n < cap - 1) {
-		int rc = read_byte(s, (uint8_t *)&hdr[n], abort_cb, deadline);
+		int rc = read_byte(io, (uint8_t *)&hdr[n], abort_cb, deadline);
 		if (rc <= 0) {
 			return rc;
 		}
@@ -245,7 +328,7 @@ static const char *hdr_field(const char *hdr, const char *name)
 	return NULL;
 }
 
-static int read_chunked(int s, uint8_t *buf, int cap, int (*abort_cb)(void), uint32_t deadline)
+static int read_chunked(ke_io_t *io, uint8_t *buf, int cap, int (*abort_cb)(void), uint32_t deadline)
 {
 	int total = 0;
 	char line[16];
@@ -253,7 +336,7 @@ static int read_chunked(int s, uint8_t *buf, int cap, int (*abort_cb)(void), uin
 		int n = 0;
 		/* 读一行十六进制块长度 */
 		while (n < (int)sizeof(line) - 1) {
-			int rc = read_byte(s, (uint8_t *)&line[n], abort_cb, deadline);
+			int rc = read_byte(io, (uint8_t *)&line[n], abort_cb, deadline);
 			if (rc <= 0) {
 				return rc < 0 ? rc : total;
 			}
@@ -281,43 +364,45 @@ static int read_chunked(int s, uint8_t *buf, int cap, int (*abort_cb)(void), uin
 		if (total + size > cap) {
 			return KE_HTTP_TOOBIG;
 		}
-		int got = read_exact(s, buf + total, size, abort_cb, deadline);
+		int got = read_exact(io, buf + total, size, abort_cb, deadline);
 		if (got != size) {
 			return got < 0 ? got : total;
 		}
 		total += size;
 		uint8_t crlf[2];
-		read_exact(s, crlf, 2, abort_cb, deadline);
+		read_exact(io, crlf, 2, abort_cb, deadline);
 	}
 }
 
 /* ---------------------------------------------------------------- 请求 */
 
-static int do_request(int s, const char *method, const char *path,
+static int do_request(ke_io_t *io, const char *method, const char *path,
                       const char *content_type,
                       const uint8_t *body, int body_len)
 {
-	char hdr[640];
+	const ke_cfg_t *cfg = ke_config();
+	char hdr[720];
 	int n = os_snprintf(hdr, sizeof(hdr),
 	                    "%s %s HTTP/1.1\r\n"
-	                    "Host: %s:%d\r\n"
-	                    "Authorization: Bearer %s\r\n"
-	                    "User-Agent: kinecho/1\r\n"
+	                    "Host: %s:%u\r\n"
+	                    "X-KinEcho-Token: %s\r\n"
+	                    "User-Agent: kinecho/2\r\n"
 	                    "Accept: */*\r\n"
 	                    "Content-Type: %s\r\n"
 	                    "Content-Length: %d\r\n"
 	                    "Connection: close\r\n\r\n",
-	                    method, path, KE_SERVER_HOST, KE_SERVER_PORT, KE_TOKEN,
+	                    method, path, cfg->host, (unsigned)cfg->port,
+	                    cfg->token,
 	                    content_type ? content_type : "application/octet-stream",
 	                    body_len);
 	if (n <= 0 || n >= (int)sizeof(hdr)) {
 		return -1;
 	}
 
-	if (send_all(s, hdr, os_strlen(hdr)) != 0) {
+	if (send_all(io, hdr, os_strlen(hdr)) != 0) {
 		return -1;
 	}
-	if (body && body_len > 0 && send_all(s, body, body_len) != 0) {
+	if (body && body_len > 0 && send_all(io, body, body_len) != 0) {
 		return -1;
 	}
 	return 0;
@@ -328,23 +413,39 @@ static int request(const char *method, const char *path, const char *content_typ
                    uint8_t *resp, int resp_cap, int (*abort_cb)(void), uint32_t timeout_ms)
 {
 	s_last_status = 0;
-	int s = open_socket(timeout_ms);
-	if (s < 0) {
+	const ke_cfg_t *cfg = ke_config();
+
+	int fd = open_socket(timeout_ms);
+	if (fd < 0) {
 		return -1;
 	}
 
+	ke_io_t io = { .fd = fd, .tls = false };
+
+	if (cfg->tls) {
+		int rc = ke_tls_begin(fd, cfg->host, abort_cb, timeout_ms);
+		if (rc != 0) {
+			KE_LOG("TLS 握手没成功：%s\r\n", ke_tls_error(rc));
+			close_socket(fd);
+			return -1;
+		}
+		io.tls = true;
+	}
+
+	int ret = -1;
 	uint32_t deadline = ms_now() + timeout_ms;
-	int rc = do_request(s, method, path, content_type, body, body_len);
+
+	int rc = do_request(&io, method, path, content_type, body, body_len);
 	if (rc != 0) {
-		close_socket(s);
-		return -1;
+		KE_LOG("请求发送失败 %s\r\n", path);
+		goto out;
 	}
 
 	char hdr[768];
-	rc = read_headers(s, hdr, sizeof(hdr), abort_cb, deadline);
+	rc = read_headers(&io, hdr, sizeof(hdr), abort_cb, deadline);
 	if (rc <= 0) {
-		close_socket(s);
-		return rc < 0 ? rc : -1;
+		ret = (rc < 0) ? rc : -1;
+		goto out;
 	}
 
 	const char *st = os_strstr(hdr, "HTTP/1.");
@@ -355,44 +456,39 @@ static int request(const char *method, const char *path, const char *content_typ
 		KE_LOG("HTTP %d for %s\r\n", s_last_status, path);
 	}
 
-	int total = -1;
+	ret = -1;
 	const char *te = hdr_field(hdr, "Transfer-Encoding");
 	const char *cl = hdr_field(hdr, "Content-Length");
 
 	if (te && !os_strncasecmp(te, "chunked", 7)) {
-		total = read_chunked(s, resp, resp_cap, abort_cb, deadline);
+		ret = read_chunked(&io, resp, resp_cap, abort_cb, deadline);
 	} else if (cl) {
 		int want = atoi(cl);
 		if (want > resp_cap) {
-			close_socket(s);
-			return KE_HTTP_TOOBIG;
+			ret = KE_HTTP_TOOBIG;
+			goto out;
 		}
 		if (want == 0) {
-			total = 0;
+			ret = 0;
 		} else {
-			total = read_exact(s, resp, want, abort_cb, deadline);
-			if (total < 0) {
-				close_socket(s);
-				return total;
-			}
-			if (total != want) {
+			ret = read_exact(&io, resp, want, abort_cb, deadline);
+			if (ret >= 0 && ret != want) {
 				/* 超时/对端提前关闭，拿到的数据不完整，当失败处理 */
-				close_socket(s);
-				KE_LOG("响应不完整：%d/%d\r\n", total, want);
-				return -2;
+				KE_LOG("响应不完整：%d/%d\r\n", ret, want);
+				ret = -2;
 			}
 		}
 	} else {
 		/* 没有长度信息：读到对端关闭为止 */
-		total = read_exact(s, resp, resp_cap, abort_cb, deadline);
-		if (total < 0) {
-			close_socket(s);
-			return total;
-		}
+		ret = read_exact(&io, resp, resp_cap, abort_cb, deadline);
 	}
 
-	close_socket(s);
-	return total;
+out:
+	if (io.tls) {
+		ke_tls_end();
+	}
+	close_socket(fd);
+	return ret;
 }
 
 int ke_http_get(const char *path, uint8_t *buf, int cap,

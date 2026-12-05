@@ -17,13 +17,18 @@ typedef enum {
 	KE_BEEP_ERR,       /* 失败：低音 */
 	KE_BEEP_NEW,       /* 新留言：两声轻快提示 */
 	KE_BEEP_NONE,      /* 没有新消息：单短音 */
+	KE_BEEP_REC,       /* 开始录音：一声短促“滴”，提示语里说的就是它 */
 } ke_beep_t;
 
 /* 打开功放关断脚、初始化 I2S(16 kHz) 与 DMIC(32 kHz) */
 void ke_audio_init(void);
 
-/* 录音：录到 KEY1 松开或写满 max_samples 为止，返回 32 kHz 样点数 */
+/* 录音：录到 KEY1 松开或写满 max_samples 为止，返回 32 kHz 样点数。
+ *
+ * 特殊返回 KE_REC_SETUP：录音过程中同时按住两个键 ≥ KE_SETUP_HOLD_MS，
+ * 说明用户要进配网而不是说话的。调用方应丢弃这段录音。 */
 int ke_audio_record(int16_t *dst, int max_samples);
+#define KE_REC_SETUP  (-100)
 
 /* 32 kHz PCM → 16 kHz 单声道 16 bit WAV（去直流 + 自适应增益）。
  * 返回写入 wav 的字节数，失败返回负数。cap 至少要为 samples*2/2 + 44。 */
@@ -35,6 +40,11 @@ int ke_audio_play_wav(const uint8_t *wav, int len, int (*abort_cb)(void));
 
 /* 提示音（会自己开关功放） */
 void ke_audio_beep(ke_beep_t kind);
+
+/* 播放一段已经归一化的 16 kHz 单声道 PCM（语音提示用）。
+ * 和播放 WAV 走同一条 I2S 通路：同样按实测硬件帧率插值重采样、同样一阶滤波，
+ * 但没有峰值归一化（素材在生成时已经归一）。abort_cb 返回 true 时立刻停。 */
+int ke_audio_play_pcm16(const int16_t *pcm, uint32_t frames, int (*abort_cb)(void));
 
 /* 想让功放省电时调（播放/提示音之外保持关闭） */
 void ke_audio_amp_off(void);

@@ -93,7 +93,7 @@
 | `firmware/` | 设备端固件（基于博通 Armino AVDK SDK / FreeRTOS），含录音、上传、播放状态机 |
 | `hardware/` | 原理图与 PCB 设计（立创 EDA 工程文件、BOM、焊接注意事项） |
 | `enclosure/` | 3D 外壳模型（STEP / STL / 装配图；板下喇叭仓 + 18650 电池仓、两颗灯导光孔、亚克力面板 `Panel.dxf` 与下单说明 `PANEL.md`） |
-| `server/` | 服务端（FastAPI + SQLite：HTTP API、WAV 存储、手机 H5 收听/说话页面） |
+| `server/` | 服务端（FastAPI + SQLite：家长面会话认证 + 设备面 per-device token、WAV 存储、手机 H5 收听/说话页面） |
 | `docs/` | 功能设计与设备/服务端协议（`docs/protocol.md`） |
 
 ## 硬件架构概览
@@ -114,6 +114,21 @@
 5. 电池使用带保护板钢壳 18650 锂离子（3.7V / 4.2V 满，≥2Ah，带焊线）；**TP4054 是 4.2V 固定截止，禁配磷酸铁锂**，过充/过放/过流由电池保护板承担，严禁弹簧电池仓
 6. WS2812B 由 3.3V 供电，蓝/白通道会偏暗，单灯状态配色只用红 / 绿 / 琥珀；若改 5V 供灯则数据线必须加电平转换
 7. 只有一颗指示灯，各状态的闪烁节奏必须严格错开（参见 `hardware/schematic-plan.md` 的单灯状态语义表）
+
+## 自动化验证
+
+推 PR 会自动跑下面这些（`.github/workflows/`），本地等价命令也列出来了：
+
+| Workflow | 查什么 | 本地等价 |
+|---|---|---|
+| **Server** | 双认证面 / 配对码一次性 / 令牌归属 / 限速 / 吊销 / 留存 / CSRF（pytest，3.11 + 3.12）；另含两条契约：缺口令拒绝启动、`NO_AUTOGEN=1` 时不给口令就不启动 | `server/.venv/bin/python -m pytest server/tests -q` |
+| **Firmware · static** | 配网页：从 C 字面量还原 HTML → 标签闭合 + 表单字段 + `node --check`；内置 TLS 信任锚：PEM 可解析 + SHA-256 与钉住值一致；公开配置里没有写死 Wi-Fi/地址/令牌 | `python3 tools/checks/check_portal.py` 等 |
+| **Firmware · build** | 真编一次 bk7258（SDK 与 arm-none-eabi 10.3 走缓存），产出 `all-app.bin` 并附上 Flash 占用 | `firmware/tools/build.sh` |
+| **Hygiene** | 私密文件没被跟踪（`ke_local.h` / `.env.local` / `certs/` / `data/`）、历史泄露过的字面量没有回来、`.gitignore` 规则真的生效；另外用 actionlint + shellcheck 校验所有 workflow | `python3 tools/checks/check_no_secrets.py` |
+| **Enclosure** | PCB 锚点校验 + 参数化建模 + 印刷件导出 | `cd enclosure && uv run enclosure.py` |
+
+> Firmware · build 首次要拉 826 MB 的 SDK（gitee 镜像）+ 149 MB 工具链，约 10 分钟；
+> 之后走缓存约 3~4 分钟。C 代码改动建议本地先跑一遍 `build.sh`。
 
 ## 相关文档
 

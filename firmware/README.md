@@ -11,20 +11,50 @@
 长轮询收父母留言 → 绿灯呼吸；拍 KEY2 依序播放。协议与灯效语义见
 [`../docs/protocol.md`](../docs/protocol.md)。
 
-### 0.1 要改的只有一个文件
+### 0.1 要改的只有**本机私密配置**（不入 git）
 
-`ap/kinecho_config.h`：
+Wi-Fi 口令、服务端地址、设备令牌都是**私密信息，不写进源码**。两条路，任选：
 
-```c
-#define KE_WIFI_SSID      "315home"
-#define KE_WIFI_PASSWORD  "sdxsdxsdxsdx"
-#define KE_SERVER_HOST    "192.168.31.48"   // 跑 server/ 那台机器
-#define KE_SERVER_PORT    8000
-#define KE_TOKEN          "dev-token"        // 与服务端 KINECHO_TOKEN 一致
-#define KE_DEVICE_ID      "kinecho"          // 与服务端 KINECHO_DEVICE_ID 一致
+**A. 运行期配（推荐）** —— 烧完板用串口把配置写进 easyflash，不碰代码：
+
+```bash
+./tools/build.sh flash                 # 没有私密配置也能编译，设备进“待配对”状态
+python3 tools/cmd.py "kinecho wifi MyHomeWiFi 我的Wi-Fi口令"
+python3 tools/cmd.py "kinecho host kinecho.example.com 443"   # 或 192.168.1.10 8000
+python3 tools/cmd.py "kinecho claim ABCD-EFGH" --wait 10      # 配对码在手机网页“添加设备”里拿
+python3 tools/cmd.py "kinecho show"
 ```
 
-改完 `./tools/build.sh flash` 即可（烧录时按 RST，见第 4 节）。
+> **串口上必须走 `ap_cmd`。** UART 接的是 CP 核的 shell，它只把 `ap_cmd <命令>`
+> 转给 AP，所以终端里直接敲 `kinecho show` 会得到 `cmd NOT found: kinecho.`。
+> 正确写法是 `ap_cmd kinecho show`；`tools/cmd.py` 会自动补这个前缀。
+> 配网/配对出问题先用 `python3 tools/cmd.py "kinecho cfgdump"` 看 flash 里到底存了什么。
+
+**B. 编译期兜底** —— 首次烧板不想每次配，就把模板复制成不入库的 `ke_local.h`：
+
+```bash
+cp ap/ke_local.h.example ap/ke_local.h   # 已在 .gitignore 里
+# 填 KE_WIFI_SSID / KE_SERVER_HOST …（只填需要的）；令牌建议留空，用 claim 拿
+```
+
+**C. 配网页（真正无屏可用的那一套）** —— 两键同时按住 5 秒：
+
+```
+[t0] LED 琥珀三闪，设备开开放热点 KinEcho-Setup（DHCP 默认 192.168.188.x）
+[t1] 手机连热点 → 浏览器打开 http://192.168.188.1/
+[t2] 填四项：Wi-Fi 名称/密码、服务端地址 https://你的域名、配对码（网页“添加设备”拿）
+     自建 CA 的话再多选一项：服务器根证书（PEM）
+[t3] 页面直接显示连接/配对结果；成功则 8 秒后关热点、进待机
+     失败会整体回滚到原配置，改一下重试即可
+```
+
+失败原因会写清楚（Wi-Fi 不对 / 配对码过期 / 地址格式错 / 服务端不通）。
+5 分钟没配完，或按一下任意键，都会关热点回到正常模式。
+
+优先级：easyflash 配置区 > `ke_local.h` > 空默认值。
+两者都没有时设备仍能启动（不是砖），只是拒工作等配（琥珀三闪 + 串口提示）。
+
+非敏感的东西（引脚、⾳频参数、超时）在 `ap/kinecho_config.h`，可以随便改。
 
 ### 0.2 开 Wi-Fi 时踩到的两个 SDK 坑（配置里已经处理）
 
@@ -53,20 +83,59 @@
 | 缓冲 | 全部 `psram_malloc`：录音 1.25 MB + WAV 0.64 MB + 下载 2 MB |
 | 阻塞与按键 | 收包用 40 ms 切片 + abort 回调，长轮询/I2S 播放都能被按键立刻打断 |
 | 线程 | 只有 `app_task`（业务顺序）+ `ke_led_task`（20 ms 灯效），不用队列和锁 |
+| 语音提示 | 离线 TTS → IMA ADPCM 编进 flash（`ke_voice.c`），解码后走同一条 I2S；同样可被按键打断 |
+
+### 0.5 状态怎么让人听懂（灯 + 语音）
+
+灯只能表达“在干什么”，表达不了“为什么”：实测时“黄灯慢闪”和“黄灯三闪”几乎没人分得清。
+所以每个关键状态都配一句人声，时长/容量的账算在下面：
+
+| 触发 | 语音 |
+|---|---|
+| 开机有 Wi-Fi 配置 | 正在连接网络 |
+| 连上 / 没连上 | 网络已连接 / 网络连不上，正在重试 |
+| 两键 5 s | 进入配网模式，请用手机连接小伴音盒 |
+| 配对成功 | 配对成功（配网页路径补一句“请在滴声后说话”） |
+| 开机未配对 | 还没有配对，请同时按住两个按键五秒 |
+| 收到新留言 | 你有一条新消息 |
+| 开机就绪（已配对） | 按住左边按键说话，拍一下右边按键收听 |
+| 上传成功 / 失败 | 消息已经发送 / 发送失败，请再说一次 |
+| 录音时没网 | 网络还没连上，请稍后再试 |
+| 按下 KEY1 | 单短“滴”（提示语里说的就是它） |
+
+素材不是手录的：`firmware/tools/gen_voice.py` 用 edge-tts 合成中文（`zh-CN-XiaoxiaoNeural`），
+ffmpeg 转 16 kHz 单声道、去首尾静音、峰值归一化，再编成 4 bit IMA ADPCM。
+目前 12 句 / 22.6 s / **176 KB**，AP 分区占用从 48% 涨到 **65%（顶余 390 KB）**。
+
+- 解码器和 Python 编码器必须严格互逆，脚本里拿 `adpcm_decode` 回算 SNR（实测 26~33 dB）自检；
+- 产物 `ap/ke_voice_data.c` + `ap/ke_voice_ids.h` **入库**，编译不需要网络；
+- 只有改文案/换音色才需要重跑脚本（`pip install edge-tts`，缓存放在 `tools/.voice_cache/`，不入库）。
 
 ### 0.4 烧板后的预期日志
 
 ```
 KINE KinEcho 启动
+KE-CFG 配置：easyflash 里没有记录，用编译期默认值
+KE-CFG 配置：server=(空):80(http) fallback=- device=kinecho wifi=(空) token=(未配对)
+KE-CLI 注册 kinecho 命令：0（串口输 `ap_cmd kinecho` 看用法）
 KE-LED led init: DWT cycle counter ok
 KE-AUD i2s init = 0
 KE-AUD dmic init=0 start=0 cfg=0x0001bb29
-KE-NET 连接 Wi-Fi "315home" …
-KE-NET sta_set_config=0 sta_start=0
-KE-NET 已联网，IP=192.168.31.50 服务端=192.168.31.48:8000
 KE-KEY keys init: KEY1=P3 KEY2=P4
-KINE 就绪：按住 KEY1 说话，拍 KEY2 听
+KE-VOICE 语音提示就绪：12 句，解码缓冲 108 KB
+KINE 还没配对：同时按住两个键 5 秒进配网，或串口输 `ap_cmd kinecho claim <配对码>`
+（此时会有语音：“还没有配对，请同时按住两个按键五秒”）
+
+# 串口配好之后重启：
+KE-NET 连接 Wi-Fi "MyHomeWiFi" …
+KE-NET 已联网，IP=192.168.1.50 dns=192.168.1.1 服务端=kinecho.example.com:443
+KINE 就绪：按住 KEY1 说话，拍 KEY2 听，长按 KEY2 重播最新一条（最新 #0）
+（语音：“按住左边按键说话，拍一下右边按键收听”）
 ```
+
+> 配置相关日志比之前多了一行**回读校验**：
+> `配置：回读 288 字节，和写入一致（crc=…）`。
+> 看到“和写入不一致”就说明 easyflash 写/读出了问题，不是配对流程的错。
 
 ---
 
@@ -690,6 +759,9 @@ firmware/
 │   ├── ap/
 │   │   ├── ap_main.c                    # 主程序：按键/录音/上传/长轮询/播放 状态机
 │   │   ├── ke_audio.[ch]                # DMIC 录音、WAV 编解码、I2S 播放、提示音
+│   │   ├── ke_voice.[ch]                # 语音播报：ADPCM 解码 + I2S 播放
+│   │   ├── ke_voice_data.c              # 自动生成的语音素材（12 句 / 176 KB）
+│   │   ├── ke_config.[ch]               # easyflash 配置区（magic/version/crc + 回读校验）
 │   │   ├── ke_net.[ch]                  # Wi-Fi STA + 可中断的极简 HTTP 客户端
 │   │   ├── ke_api.[ch]                  # 服务端 4 个接口 + 极小 JSON 取值
 │   │   ├── ke_led.[ch]                  # WS2812B（DWT 精确时序）+ 灯效
@@ -710,6 +782,8 @@ firmware/
 │   └── 3_dmic_stream_main.c  # 官方 ADK stream 探针 + DMIC 开关交替（万用表用）
 └── tools/
     ├── build.sh              # 同步仓库工程到 SDK + 编译（+ 烧录 / 只同步）
+    ├── gen_voice.py          # 离线 TTS → 16 kHz → IMA ADPCM → ke_voice_data.c
+    ├── cmd.py                # 串口发 CLI 命令（自动补 ap_cmd 前缀）
     ├── bk_flash.py           # BK7258 UART 烧录器（带解保护 + 时间戳日志）
     ├── bk_probe.py           # 只读诊断：读 flash、查状态寄存器、判断 8M/16M
     ├── cap.py                # 复位后第一时间抓串口（抢启动日志）

@@ -56,6 +56,42 @@ body {
 
 .status { font-size: 13px; color: var(--muted); text-align: right; }
 
+.logout {
+  font: inherit; font-size: 12px; line-height: 1;
+  padding: 7px 10px; border-radius: 999px;
+  border: 1px solid var(--line); background: transparent; color: var(--muted);
+  cursor: pointer;
+}
+.logout:hover { color: var(--ink); border-color: var(--muted); }
+.logout[hidden] { display: none; }
+
+.link-btn {
+  display: inline-block; margin-top: 8px;
+  font: inherit; font-size: 13px;
+  padding: 0; border: 0; background: transparent;
+  color: var(--up); text-decoration: underline; text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.pair-code, #pair-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 26px; letter-spacing: .12em; color: var(--ink);
+}
+
+.device-title { margin-top: 14px !important; font-size: 14px !important; }
+.device-list { list-style: none; margin: 6px 0 12px; padding: 0; }
+.device-list li {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 14px;
+}
+.device-list li:last-child { border-bottom: 0; }
+.device-list .dev-meta { color: var(--muted); font-size: 12px; }
+.device-list .revoke {
+  font: inherit; font-size: 12px; padding: 5px 9px; border-radius: 999px;
+  border: 1px solid var(--line); background: transparent; color: var(--accent);
+  cursor: pointer;
+}
+
 main { padding: 16px 14px 0; max-width: 720px; margin: 0 auto; }
 
 .hint {

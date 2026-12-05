@@ -14,3 +14,17 @@ node_modules/
 # build artifacts
 dist/
 build/
+
+# ── 私密 / 本机专属配置，绝不入库 ─────────────────────────────────────
+# 固件：Wi-Fi、服务端地址、设备令牌（从 ke_local.h.example 复制而来）
+firmware/kinecho_check/ap/ke_local.h
+# 服务端：管理员口令（run.sh 首次启动会自动生成）
+server/.env.local
+server/.env
+# 证书私钥（tools/gen_cert.sh 生成）
+server/certs/
+# 录音与数据库
+server/data/
+# 串口抓的日志
+*.log
+firmware/tools/.voice_cache/
