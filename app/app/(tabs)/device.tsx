@@ -178,7 +178,7 @@ export default function DeviceScreen() {
         {connected ? (
           <Appbar.Action icon="bluetooth-off" onPress={disconnect} />
         ) : (
-          <Appbar.Action icon="bluetooth-search" onPress={scan} disabled={scanning} />
+          <Appbar.Action icon="bluetooth-connect" onPress={scan} disabled={scanning} />
         )}
       </Appbar.Header>
 

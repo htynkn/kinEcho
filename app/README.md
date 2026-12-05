@@ -40,6 +40,39 @@ npx expo prebuild -p android        # 生成 android/（不入库）
 npx expo run:android                # Expo Go 跑不了 BLE，必须 dev build
 ```
 
+> `assembleRelease` / `./gradlew` 直接跑需要 SDK 路径。`expo run:android` 会自己带，
+> 手敲 gradlew 时要显式给：`ANDROID_HOME=$HOME/Android/Sdk JAVA_HOME=/usr/lib/jvm/java-17-openjdk-amd64 ./gradlew assembleRelease`
+> （JDK 21 只有 JRE 的话会报 `does not provide [JAVA_COMPILER]`，见下）。
+
+### debug 包 vs release 包：别把「unable to load script」当代码 bug
+
+| 变体 | JS bundle | 启动依赖 | 装到手机上会出现 |
+|---|---|---|---|
+| `assembleDebug` | **不内置**，运行时从 Metro 拉 | 必须 Metro 在跑 + 手机能连到 8081 | Metro 没起/连不上 → **`Unable to load script`** 红屏 |
+| `assembleRelease` | 内置 `assets/index.android.bundle`（Hermes 字节码） | 无 | 断网断 USB 都能启动 |
+
+所以给真机装包（给家里人用的那台）**一定用 release**：
+
+```bash
+(cd android && ./gradlew assembleRelease)
+adb install -r android/app/build/outputs/apk/release/app-release.apk
+```
+
+release 变体在 `app/build.gradle` 里沿用 `signingConfigs.debug`（Expo 模板默认），
+自用够了；要上架再换自己的 keystore。`gradle.properties` 里 `enableMinifyInReleaseBuilds=true`，
+R8 会裁掉没引用的代码，改完原生依赖记得跑一遍真机冒烟。
+
+确实要调试 debug 包时，把 Metro 和端口转发一起起来：
+
+```bash
+npx expo start --dev-client          # 终端 A：Metro 在 :8081
+adb reverse tcp:8081 tcp:8081        # 手机 -> 电脑（换 USB 口/重插都要重做）
+adb shell am force-stop com.kinecho.app && adb shell am start -n com.kinecho.app/.MainActivity
+```
+
+> debug 下还会弹 LogBox 警告。**那条黄色横幅会盖住底部 tab 栏**，出现警告时
+> 「切 tab 点不动」往往是横幅吃掉了点击，不是导航坏了。
+
 ### 国内网络：Gradle / Maven 走镜像
 
 `expo prebuild` 每次都会重新生成 `android/`，手改 `gradle-wrapper.properties` 会被冲掉，
