@@ -96,19 +96,24 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
+      # GitHub 的 ubuntu runner 自带 Android SDK（/usr/local/lib/android/sdk）。
+      # 不用 android-actions/setup-android：它在新的 cmdline-tools 上会执行
+      # `sdkmanager tools`（这个包已经不存在了），第一步就退出 1。
       - name: Install SDK packages
+        env:
+          ANDROID_HOME: /usr/local/lib/android/sdk
+          ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
         run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKM" --licenses > /dev/null || true
           # compileSdk 37 是 Expo SDK 58 的 AAR 元数据下限；targetSdk 36 = Android 16
           # 注意平台包名是 android-37.0（带小版本号），不是 android-37
-          sdkmanager --install \
+          "$SDKM" --install \
             "platform-tools" \
             "platforms;android-37.0" \
             "build-tools;36.0.0" \
             "ndk;27.1.12297006"
-          sdkmanager --list_installed | sed -n '1,20p'
+          "$SDKM" --list_installed | grep -E "platforms;|build-tools;3[67]|ndk;27"
 
       - name: Cache Gradle
         uses: actions/cache@v6

@@ -176,20 +176,24 @@ jobs:
       - name: Python deps for SDK build
         run: |
           uv venv --python 3.12 "$KE_VENV"
+          # setuptools 是给 SDK 的 build_tools 用的：它 `import distutils`，
+          # 而 distutils 在 Python 3.12 已经从标准库删掉了（本地 3.11 没暴露这个坑）
           uv pip install --python "$KE_VENV/bin/python" \
-            click_option_group pycryptodome cryptography kconfiglib openpyxl
+            click_option_group pycryptodome cryptography kconfiglib openpyxl setuptools
           mkdir -p "$KE_PY_SHIM"
           # 必须是包装脚本而不是符号链接：venv 的 python 被软链到别处时，
           # 会按链接路径算 sys.prefix，从而找不到 venv 里装的包（CI 上真踩到过）。
           printf '#!/bin/sh\nexec "%s/bin/python" "$@"\n' "$KE_VENV" > "$KE_PY_SHIM/python3"
           chmod +x "$KE_PY_SHIM/python3"
-          "$KE_PY_SHIM/python3" -c "import click_option_group, Crypto, kconfiglib; print('sdk python deps ok')"
+          "$KE_PY_SHIM/python3" -c "import click_option_group, Crypto, kconfiglib, distutils; print('sdk python deps ok')"
           "$KE_PY_SHIM/python3" -c "import sys; print('shim python:', sys.executable, sys.prefix)"
 
       - name: Build
         working-directory: firmware/tools
         run: |
           # 没有 ke_local.h 是正常状态：按空默认值编译，设备进"待配对"
+          # pipefail：否则 tee 的退出码会盖掉 build.sh 的失败
+          set -o pipefail
           ./build.sh 2>&1 | tee /tmp/build.log
 
       - name: Check artifacts
