@@ -29,6 +29,8 @@ type Ctx = {
   saveServer: (url: string, device: string) => Promise<void>;
   login: (url: string, password: string, device: string) => Promise<void>;
   logout: () => Promise<void>;
+  /** 服务端回 401（会话过期/被踢）时调用：只改本地状态，不去删口令 */
+  markLoggedOut: () => void;
 };
 
 const SettingsContext = createContext<Ctx | null>(null);
@@ -89,9 +91,21 @@ export function SettingsProvider({ children }: { children: React.ReactNode }) {
     setLoggedIn(false);
   }, [api]);
 
+  const markLoggedOut = useCallback(() => setLoggedIn(false), []);
+
   const value = useMemo(
-    () => ({ ready, serverUrl, device, loggedIn, api, saveServer, login, logout }),
-    [ready, serverUrl, device, loggedIn, api, saveServer, login, logout],
+    () => ({
+      ready,
+      serverUrl,
+      device,
+      loggedIn,
+      api,
+      saveServer,
+      login,
+      logout,
+      markLoggedOut,
+    }),
+    [ready, serverUrl, device, loggedIn, api, saveServer, login, logout, markLoggedOut],
   );
 
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;

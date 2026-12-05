@@ -1,11 +1,18 @@
 name: App
 
-# App 两道关（只做 Android，不需要真机/Android SDK）：
+# App 三道关（只做 Android，不需要真机/模拟器）：
 #   typecheck —— tsc --noEmit。
 #   bundle    —— expo export 打一次 JS bundle，能抓出 Metro 解析不到的文件、
-#                expo-router 路由表错误、以及只在打包时才暴露的类型/导入问题。
+#                expo-router 路由表错误、以及只在打包时才暴露的导入问题。
+#   android   —— prebuild + gradlew assembleDebug，真编一次 APK：
+#                compileSdk 37 / targetSdk 36（Android 16），minSdk 24。
 #
-# 本地等价：cd app && npx tsc --noEmit && npx expo export --platform android
+# 本地等价：
+#   cd app && npx tsc --noEmit && npx expo export --platform android
+#   cd app && npx expo prebuild -p android && (cd android && ./gradlew assembleDebug)
+#
+# 注意：CI 里 KINECHO_CN_MIRROR=0，Gradle/Maven 都走官方源；国内本地开发默认
+# 走腾讯云 + 阿里云镜像（app/plugins/withChinaMirrors.js）。
 
 on:
   pull_request:
@@ -61,3 +68,95 @@ jobs:
       - name: 蓝牙协议与固件一致
         working-directory: .
         run: python3 tools/checks/check_ble_protocol.py
+
+  build-android:
+    name: Android 原生编译（compileSdk 37 / targetSdk 36）
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: app
+    env:
+      KINECHO_CN_MIRROR: "0"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Node
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      # RN 0.88 的 Gradle 插件要求 JDK 17 toolchain；21 也能跑，但 17 不需要额外下载
+      - name: Setup JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install SDK packages
+        run: |
+          # compileSdk 37 是 Expo SDK 58 的 AAR 元数据下限；targetSdk 36 = Android 16
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-37" \
+            "build-tools;36.0.0" \
+            "ndk;27.1.12297006"
+          sdkmanager --list_installed | sed -n '1,20p'
+
+      - name: Cache Gradle
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('app/android/gradle/wrapper/gradle-wrapper.properties', 'app/package-lock.json') }}
+          restore-keys: gradle-${{ runner.os }}-
+
+      - name: Install npm deps
+        run: npm ci --legacy-peer-deps
+
+      - name: Prebuild（生成 android/）
+        run: npx expo prebuild -p android --clean
+
+      - name: 确认 SDK 版本
+        run: |
+          grep -E "compileSdk|targetSdk" android/gradle.properties
+          grep -q "android.targetSdkVersion=36" android/gradle.properties \
+            || { echo "::error::targetSdk 不是 36（Android 16）"; exit 1; }
+
+      - name: Gradle assembleDebug
+        working-directory: app/android
+        run: |
+          # 只编 arm64：CI 只要证明能编出 APK，不用四个 ABI 都编
+          ./gradlew assembleDebug --no-daemon -PreactNativeArchitectures=arm64-v8a
+
+      - name: Check APK
+        run: |
+          APK=$(ls android/app/build/outputs/apk/debug/*.apk | head -1)
+          ls -lh "$APK"
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | head -1)
+          "$AAPT" dump badging "$APK" | grep -E "^package:|targetSdkVersion"
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: kinecho-app-debug-${{ github.run_number }}
+          path: app/android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Android build"
+            echo ""
+            echo "- compileSdk 37 / targetSdk 36（Android 16）/ minSdk 24"
+            echo "- 时钟：Gradle 走官方源（CI 不启用国内镜像）"
+          } >> "$GITHUB_STEP_SUMMARY"

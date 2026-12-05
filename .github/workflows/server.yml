@@ -28,14 +28,12 @@ concurrency:
 
 jobs:
   test:
-    name: pytest (py${{ matrix.python }})
+    name: pytest
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        # 3.12 是 run.sh 默认；3.11 兜住"部署机器上不是最新版"的情况
-        python: ["3.11", "3.12"]
+    env:
+      # 只跑一个版本：run.sh 默认的 3.12。多版本矩阵对这个小服务没有额外收益。
+      PYTHON_VERSION: "3.12"
     defaults:
       run:
         working-directory: server
@@ -46,7 +44,7 @@ jobs:
       - name: Install uv
         uses: astral-sh/setup-uv@v7
         with:
-          python-version: ${{ matrix.python }}
+          python-version: ${{ env.PYTHON_VERSION }}
           enable-cache: true
           cache-dependency-glob: |
             server/requirements.txt
@@ -54,7 +52,7 @@ jobs:
 
       - name: Sync dependencies
         run: |
-          uv venv --python ${{ matrix.python }}
+          uv venv --python "$PYTHON_VERSION"
           uv pip install -r requirements.txt -r requirements-dev.txt
 
       - name: Byte-compile
@@ -101,7 +99,7 @@ jobs:
         working-directory: server
         run: |
           {
-            echo "### Server tests (py${{ matrix.python }})"
+            echo "### Server tests (py$PYTHON_VERSION)"
             echo ""
             echo "- 认证面：家长会话 cookie / 设备 per-device token"
             echo "- 覆盖：登录与会话、配对码一次性、令牌归属、限速、吊销、留存清理、CSRF"

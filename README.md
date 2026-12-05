@@ -128,7 +128,7 @@
 | **Hygiene** | 私密文件没被跟踪（`ke_local.h` / `.env.local` / `certs/` / `data/`）、历史泄露过的字面量没有回来、`.gitignore` 规则真的生效；另外用 actionlint + shellcheck 校验所有 workflow | `python3 tools/checks/check_no_secrets.py` |
 | **Enclosure** | PCB 锚点校验 + 参数化建模 + 印刷件导出 | `cd enclosure && uv run enclosure.py` |
 
-> Firmware · build 首次要拉 826 MB 的 SDK（gitee 镜像）+ 149 MB 工具链，约 10 分钟；
+> Firmware · build 首次要拉 826 MB 的 SDK（官方 GitHub 仓库，固定 tag）+ 115 MB 工具链（developer.arm.com），约 10 分钟；
 > 之后走缓存约 3~4 分钟。C 代码改动建议本地先跑一遍 `build.sh`。
 
 ## 相关文档

@@ -28,11 +28,37 @@ Android 客户端。**蓝牙只用来配置设备，语音留言全部走 Wi-Fi 
 
 ## 跑起来
 
+环境：**JDK 17**、Android SDK（platform 37 / build-tools 36 / NDK 27.1.12297006）。
+`compileSdk 37`（Expo SDK 58 的 AAR 元数据下限）、**`targetSdk 36`（Android 16）**、`minSdk 24`。
+
 ```bash
 cd app
 npm install --legacy-peer-deps      # react/react-dom 的 peer 版本冲突，见下
-npx expo run:android                # 需要 Android SDK；Expo Go 跑不了 BLE
+npx expo prebuild -p android        # 生成 android/（不入库）
+(cd android && ./gradlew assembleDebug)
+# 或者一步到位装到手机：
+npx expo run:android                # Expo Go 跑不了 BLE，必须 dev build
 ```
+
+### 国内网络：Gradle / Maven 走镜像
+
+`expo prebuild` 每次都会重新生成 `android/`，手改 `gradle-wrapper.properties` 会被冲掉，
+所以镜像由 **config plugin** 注入（`plugins/withChinaMirrors.js`，已挂进 `app.json`）：
+
+- Gradle 发行包 → `mirrors.cloud.tencent.com/gradle`（同版本同文件名）
+- Maven 依赖 → `maven.aliyun.com`（public / google / gradle-plugin），
+  同时插到 `buildscript.repositories`、`allprojects.repositories`、`settings.gradle` 的 `pluginManagement`
+
+想验证"官方源也能装"，或者跑 CI（GitHub runner 直连官方更稳）：
+
+```bash
+KINECHO_CN_MIRROR=0 npx expo prebuild -p android --clean
+```
+
+> 顺带记两个本地踩坑：`/usr/lib/jvm/java-21-openjdk-amd64` 只有 JRE（没有 javac）时
+> Gradle 会报 `Toolchain installation ... does not provide [JAVA_COMPILER]`，装 `openjdk-21-jdk`
+> 或用 JDK 17 的 `JAVA_HOME` 即可；NDK 目录里只有 `.installer` 没有 `source.properties`
+> 也是同一个症状（`[CXX1101] NDK ... did not have a source.properties file`），`sdkmanager "ndk;27.1.12297006"` 重装。
 
 > `--legacy-peer-deps`：`expo-router` 的 web 依赖链会拉 `react-dom@19.3.1`，
 > 它要求 `react@^19.3.1`，而 Expo SDK 58 锁的是 `react@19.3.0`。只做 Android 时可以忽略这个冲突；

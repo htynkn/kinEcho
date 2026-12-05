@@ -6,9 +6,11 @@ import {
   Appbar,
   Button,
   Card,
+  Dialog,
   Divider,
   IconButton,
   List,
+  Portal,
   Snackbar,
   Text,
   useTheme,
@@ -16,7 +18,7 @@ import {
 import { AudioModule, AudioPlayer, createAudioPlayer, useAudioStream } from 'expo-audio';
 import { File } from 'expo-file-system';
 
-import { Message } from '../../src/api/client';
+import { ApiError, Message } from '../../src/api/client';
 import { useSettings } from '../../src/state/settings';
 
 const MIN_SAMPLES = 3200; // 0.2 s @16k，太短的当误触
@@ -28,7 +30,7 @@ const MIN_SAMPLES = 3200; // 0.2 s @16k，太短的当误触
  */
 export default function MessagesScreen() {
   const theme = useTheme();
-  const { api, loggedIn, device } = useSettings();
+  const { api, loggedIn, device, markLoggedOut } = useSettings();
   const { stream } = useAudioStream({ sampleRate: 16000, channels: 1, encoding: 'int16' });
 
   const [messages, setMessages] = useState<Message[]>([]);
@@ -37,28 +39,59 @@ export default function MessagesScreen() {
   const [sending, setSending] = useState(false);
   const [snack, setSnack] = useState('');
   const [preparing, setPreparing] = useState(false);
+  const [confirmClear, setConfirmClear] = useState(false);
   const player = useRef<AudioPlayer | null>(null);
 
-  const refresh = useCallback(async () => {
-    if (!loggedIn) {
-      setMessages([]);
-      return;
-    }
-    setLoading(true);
-    try {
-      setMessages(await api.messages());
-    } catch (err) {
-      setSnack(err instanceof Error ? err.message : '读取留言失败');
-    } finally {
-      setLoading(false);
-    }
-  }, [api, loggedIn]);
+  const fail = useCallback(
+    (err: unknown, fallback: string) => {
+      if (err instanceof ApiError && err.status === 401) {
+        markLoggedOut();
+        setSnack('登录已过期，请到“设置”重新登录');
+        return;
+      }
+      setSnack(err instanceof Error ? err.message : fallback);
+    },
+    [markLoggedOut],
+  );
 
+  const refresh = useCallback(
+    async (quiet = false) => {
+      if (!loggedIn) {
+        setMessages([]);
+        return;
+      }
+      if (!quiet) {
+        setLoading(true);
+      }
+      try {
+        setMessages(await api.messages());
+      } catch (err) {
+        fail(err, '读取留言失败');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [api, fail, loggedIn],
+  );
+
+  // 停留在这个页面时每 5 秒刷一次；退出页面就停，避免后台空转
   useFocusEffect(
     useCallback(() => {
       refresh();
+      const timer = setInterval(() => refresh(true), 5000);
+      return () => clearInterval(timer);
     }, [refresh]),
   );
+
+  const clearAll = useCallback(async () => {
+    try {
+      const n = await api.clearMessages(device);
+      setMessages([]);
+      setSnack(`已清空 ${n} 条留言`);
+    } catch (err) {
+      fail(err, '清空失败');
+    }
+  }, [api, device, fail]);
 
   const startRecord = useCallback(async () => {
     try {
@@ -93,11 +126,11 @@ export default function MessagesScreen() {
       setSnack('已发送，孩子在设备上拍一下就能听到');
       await refresh();
     } catch (err) {
-      setSnack(err instanceof Error ? err.message : '发送失败');
+      fail(err, '发送失败');
     } finally {
       setSending(false);
     }
-  }, [api, recording, refresh, stream]);
+  }, [api, fail, recording, refresh, stream]);
 
   const play = useCallback(
     async (msg: Message) => {
@@ -113,12 +146,12 @@ export default function MessagesScreen() {
           prev.map((m) => (m.id === msg.id ? { ...m, played_at: Date.now() } : m)),
         );
       } catch (err) {
-        setSnack(err instanceof Error ? err.message : '播放失败');
+        fail(err, '播放失败');
       } finally {
         setPreparing(false);
       }
     },
-    [api],
+    [api, fail],
   );
 
   const remove = useCallback(
@@ -127,17 +160,22 @@ export default function MessagesScreen() {
         await api.deleteMessage(msg.id);
         setMessages((prev) => prev.filter((m) => m.id !== msg.id));
       } catch (err) {
-        setSnack(err instanceof Error ? err.message : '删除失败');
+        fail(err, '删除失败');
       }
     },
-    [api],
+    [api, fail],
   );
 
   return (
     <View style={styles.flex}>
       <Appbar.Header>
         <Appbar.Content title="留言" subtitle={device} />
-        <Appbar.Action icon="refresh" onPress={refresh} disabled={loading} />
+        <Appbar.Action icon="refresh" onPress={() => refresh()} disabled={loading} />
+        <Appbar.Action
+          icon="delete-sweep"
+          onPress={() => setConfirmClear(true)}
+          disabled={!loggedIn || messages.length === 0}
+        />
       </Appbar.Header>
 
       <ScrollView
@@ -232,6 +270,27 @@ export default function MessagesScreen() {
           </>
         )}
       </ScrollView>
+
+      <Portal>
+        <Dialog visible={confirmClear} onDismiss={() => setConfirmClear(false)}>
+          <Dialog.Icon icon="alert" />
+          <Dialog.Title>清空全部留言？</Dialog.Title>
+          <Dialog.Content>
+            <Text variant="bodyMedium">服务端会同时删掉音频文件，不可恢复。</Text>
+          </Dialog.Content>
+          <Dialog.Actions>
+            <Button onPress={() => setConfirmClear(false)}>取消</Button>
+            <Button
+              onPress={() => {
+                setConfirmClear(false);
+                clearAll();
+              }}
+            >
+              清空
+            </Button>
+          </Dialog.Actions>
+        </Dialog>
+      </Portal>
 
       <Snackbar visible={!!snack} onDismiss={() => setSnack('')} duration={4000}>
         {snack}

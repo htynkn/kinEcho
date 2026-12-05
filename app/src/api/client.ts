@@ -12,7 +12,7 @@
  *   DELETE /api/v1/messages/{id}            删除一条
  *   GET    /api/v1/status                   待播/待听统计
  */
-import { File, Paths } from 'expo-file-system';
+import { Directory, File, Paths } from 'expo-file-system';
 
 export type Message = {
   id: number;
@@ -135,7 +135,7 @@ export class KinechoApi {
   async downloadAudio(msg: Message): Promise<string> {
     const res = await this.request(`/api/v1/messages/${msg.id}/audio`);
     const buf = new Uint8Array(await res.arrayBuffer());
-    const dir = new File(Paths.cache, 'kinecho');
+    const dir = new Directory(Paths.cache, 'kinecho');
     if (!dir.exists) {
       dir.create({ intermediates: true });
     }
@@ -154,6 +154,15 @@ export class KinechoApi {
 
   async deleteMessage(id: number): Promise<void> {
     await this.request(`/api/v1/messages/${id}`, { method: 'DELETE' });
+  }
+
+  /** 清空某设备全部留言（服务端同时删文件） */
+  async clearMessages(device: string): Promise<number> {
+    const res = await this.request(`/api/v1/messages?device=${encodeURIComponent(device)}`, {
+      method: 'DELETE',
+    });
+    const body = (await res.json()) as { deleted?: number };
+    return body.deleted ?? 0;
   }
 
   async status(): Promise<unknown> {

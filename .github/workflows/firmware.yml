@@ -101,6 +101,8 @@ jobs:
       # GitHub 托管 runner 的 HOME 固定是 /home/runner；这里写死是因为
       # cache 的 path 需要字面量路径（不展开 shell 变量）
       HOME_DIR: /home/runner
+      # 官方源码（Beken 在 GitHub / Gitee / GitLab 同步发布），CI 直接走 GitHub
+      SDK_REPO: https://github.com/bekencorp/bk_avdk_smp.git
       SDK_BRANCH: release/v3.1.1.9
       TOOLCHAIN_VER: gcc-arm-none-eabi-10.3-2021.10
       SDK_DIR: /home/runner/armino/bk_avdk_smp
@@ -117,14 +119,14 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /home/runner/armino/bk_avdk_smp
-          key: sdk-bk_avdk_smp-${{ env.SDK_BRANCH }}-v1
+          key: sdk-bk_avdk_smp-github-${{ env.SDK_BRANCH }}-v2
 
       - name: Cache toolchain
         id: cache-toolchain
         uses: actions/cache@v6
         with:
           path: /home/runner/armino/toolchain
-          key: toolchain-${{ env.TOOLCHAIN_VER }}-v1
+          key: toolchain-armofficial-${{ env.TOOLCHAIN_VER }}-v2
 
       # 无条件装：即使 SDK/工具链缓存全命中，后面的 "Python deps" 也要用 uv
       - name: Install uv
@@ -132,30 +134,34 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Clone SDK（gitee 镜像，带重试）
+      # 走官方仓库，不用镜像：镜像的 branch/tag 命名和官方不一致（gitee 上
+      # release/v3.1.1.9 是分支，GitHub 上是同名 tag），而且镜像偶发限流。
+      # tag = 固定 commit，重现性也比浮动分支好。
+      - name: Clone SDK（官方 GitHub，固定 tag）
         if: steps.cache-sdk.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME_DIR/armino"
-          # 826 MB，GitHub 的 runner 拉 gitee 有时会抖一下，重试 3 次
+          # 826 MB，重试 3 次兜住偶发网络抖动
           for attempt in 1 2 3; do
             echo "==> clone 尝试 $attempt"
             rm -rf "$SDK_DIR"
-            if git clone --depth 1 -b "$SDK_BRANCH" \
-                 https://gitee.com/bekencorp/bk_avdk_smp.git "$SDK_DIR"; then
+            if git clone --depth 1 -b "$SDK_BRANCH" "$SDK_REPO" "$SDK_DIR"; then
+              git -C "$SDK_DIR" describe --tags
               du -sh "$SDK_DIR"
               exit 0
             fi
             sleep 15
           done
-          echo "::error::SDK 克隆失败（gitee 镜像不可达或限流）。可以稍后重跑，或在本地执行 firmware/tools/build.sh。"
+          echo "::error::SDK 克隆失败。可以稍后重跑，或在本地执行 firmware/tools/build.sh。"
           exit 1
 
-      - name: Download toolchain（华为云镜像）
+      # 官方 ARM 下载地址（不要镜像：第三方镜像的版本/文件名会变）
+      - name: Download toolchain（developer.arm.com）
         if: steps.cache-toolchain.outputs.cache-hit != 'true'
         run: |
           mkdir -p "$HOME_DIR/armino/toolchain"
           curl -fL --retry 3 --retry-delay 5 -o /tmp/gcc103.tar.bz2 \
-            "https://mirrors.huaweicloud.com/openharmony/compiler/gcc-arm-none-eabi/10.3/linux/gcc-arm-none-eabi-10.3-2021.10-x86_64-linux.tar.bz2"
+            "https://developer.arm.com/-/media/Files/downloads/gnu-rm/10.3-2021.10/${TOOLCHAIN_VER}-x86_64-linux.tar.bz2"
           tar -xjf /tmp/gcc103.tar.bz2 -C "$HOME_DIR/armino/toolchain"
           rm -f /tmp/gcc103.tar.bz2
 
