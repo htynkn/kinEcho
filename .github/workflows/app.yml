@@ -139,9 +139,10 @@ jobs:
 
       - name: Check APK
         run: |
-          APK=$(ls android/app/build/outputs/apk/debug/*.apk | head -1)
+          APK=$(find android/app/build/outputs/apk/debug -name '*.apk' -print -quit)
+          test -n "$APK" || { echo "::error::没有产出 APK"; exit 1; }
           ls -lh "$APK"
-          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 | head -1)
+          AAPT=$(find "$ANDROID_HOME/build-tools" -maxdepth 2 -name aapt2 -print -quit)
           "$AAPT" dump badging "$APK" | grep -E "^package:|targetSdkVersion"
 
       - name: Upload APK
