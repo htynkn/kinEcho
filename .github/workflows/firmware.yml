@@ -179,8 +179,12 @@ jobs:
           uv pip install --python "$KE_VENV/bin/python" \
             click_option_group pycryptodome cryptography kconfiglib openpyxl
           mkdir -p "$KE_PY_SHIM"
-          ln -sf "$KE_VENV/bin/python" "$KE_PY_SHIM/python3"
+          # 必须是包装脚本而不是符号链接：venv 的 python 被软链到别处时，
+          # 会按链接路径算 sys.prefix，从而找不到 venv 里装的包（CI 上真踩到过）。
+          printf '#!/bin/sh\nexec "%s/bin/python" "$@"\n' "$KE_VENV" > "$KE_PY_SHIM/python3"
+          chmod +x "$KE_PY_SHIM/python3"
           "$KE_PY_SHIM/python3" -c "import click_option_group, Crypto, kconfiglib; print('sdk python deps ok')"
+          "$KE_PY_SHIM/python3" -c "import sys; print('shim python:', sys.executable, sys.prefix)"
 
       - name: Build
         working-directory: firmware/tools
